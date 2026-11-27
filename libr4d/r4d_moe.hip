@@ -539,8 +539,15 @@ __device__ __forceinline__ Stage8 moe_w4_bytes(uint4 p, const uint32_t (&tab)[4]
 /* The packed half of a Stage8's worth of K, or zeros for a row this block does not own. Zeros
  * expand to entry 0 (E4M3 zero under -8..7, 1.125 under w4nl); either way the column contributes
  * nothing, since staging gives an unowned column a weight scale of zero. */
-__device__ __forceinline__ uint4 w4_load(const uint8_t* __restrict__ src, bool live) {
-    return live ? *(const uint4*)src : make_uint4(0, 0, 0, 0);
+typedef unsigned r4d_moe_u4v __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint4 w4_load(const uint8_t* __restrict__ src, bool live,
+                                         bool nt = false) {
+    if (!live) return make_uint4(0, 0, 0, 0);
+    if (!nt) return *(const uint4*)src;
+    /* K-32: the builtin takes a native vector; HIP's uint4 is a class type. */
+    const r4d_moe_u4v v = __builtin_nontemporal_load((const r4d_moe_u4v*)src);
+    return make_uint4(v.x, v.y, v.z, v.w);
 }
 
 /* ---- UW: the weight stream from a uniform global address ----------------------------------------
@@ -553,7 +560,6 @@ __device__ __forceinline__ uint4 w4_load(const uint8_t* __restrict__ src, bool l
  * Under UW the table entries are made uniform with readfirstlane (`e` is block-uniform) and loaded
  * through address_space(1), as in the dense w4 kernels: SGPR base, global_load, no premature wait.
  * Bit-identical. A pooled expert's host-memory entry is still a global address. */
-typedef unsigned r4d_moe_u4v __attribute__((ext_vector_type(4)));
 typedef __attribute__((address_space(1))) const r4d_moe_u4v* r4d_moe_gu4;
 typedef __attribute__((address_space(1))) const uint32_t*    r4d_moe_gu32;
 typedef __attribute__((address_space(1))) const uint16_t*    r4d_moe_gu16;
@@ -567,22 +573,44 @@ __device__ __forceinline__ const P* uw_ptr(const P* p) {
     return (const P*)(uintptr_t)(((uint64_t)hi << 32) | lo);
 }
 template <bool UW>
-__device__ __forceinline__ uint4 w4_load_w(const uint8_t* __restrict__ src, bool live) {
-    if constexpr (!UW) return w4_load(src, live);
+__device__ __forceinline__ uint4 w4_load_w(const uint8_t* __restrict__ src, bool live,
+                                           bool nt = false) {
+    if constexpr (!UW) return w4_load(src, live, nt);
     if (!live) return make_uint4(0, 0, 0, 0);
-    const r4d_moe_u4v v = *(r4d_moe_gu4)src;
+    const r4d_moe_gu4 q = (r4d_moe_gu4)src;
+    const r4d_moe_u4v v = nt ? __builtin_nontemporal_load(q) : *q;
     return make_uint4(v.x, v.y, v.z, v.w);
 }
 template <bool UW>
-__device__ __forceinline__ Stage8 stage8_load_w(const uint8_t* __restrict__ src, bool live) {
-    if constexpr (!UW) return stage8_load(src, live);
+__device__ __forceinline__ Stage8 stage8_load_w(const uint8_t* __restrict__ src, bool live,
+                                                bool nt = false) {
+    if constexpr (!UW) {
+        if (!nt) return stage8_load(src, live);
+        Stage8 r;
+        r.v = make_uint4(0, 0, 0, 0);
+        r.w = make_uint4(0, 0, 0, 0);
+        if (live) {
+            const r4d_moe_u4v a = __builtin_nontemporal_load((const r4d_moe_u4v*)src);
+            const r4d_moe_u4v b = __builtin_nontemporal_load((const r4d_moe_u4v*)(src + 16));
+            r.v = make_uint4(a.x, a.y, a.z, a.w);
+            r.w = make_uint4(b.x, b.y, b.z, b.w);
+        }
+        return r;
+    }
     Stage8 r;
     r.v = make_uint4(0, 0, 0, 0);
     r.w = make_uint4(0, 0, 0, 0);
     if (live) {
-        const r4d_moe_u4v a = *(r4d_moe_gu4)src, b = *(r4d_moe_gu4)(src + 16);
-        r.v = make_uint4(a.x, a.y, a.z, a.w);
-        r.w = make_uint4(b.x, b.y, b.z, b.w);
+        if (nt) {
+            const r4d_moe_u4v a = __builtin_nontemporal_load((r4d_moe_gu4)src);
+            const r4d_moe_u4v b = __builtin_nontemporal_load((r4d_moe_gu4)(src + 16));
+            r.v = make_uint4(a.x, a.y, a.z, a.w);
+            r.w = make_uint4(b.x, b.y, b.z, b.w);
+        } else {
+            const r4d_moe_u4v a = *(r4d_moe_gu4)src, b = *(r4d_moe_gu4)(src + 16);
+            r.v = make_uint4(a.x, a.y, a.z, a.w);
+            r.w = make_uint4(b.x, b.y, b.z, b.w);
+        }
     }
     return r;
 }
@@ -590,15 +618,17 @@ __device__ __forceinline__ Stage8 stage8_load_w(const uint8_t* __restrict__ src,
  * Two 64-bit loads gather its four dwords; subgroup-scaled codebooks retain their row loads. */
 template <int W4, bool UW>
 __device__ __forceinline__ uint4 moe_w4_load(const uint8_t* base, uint32_t row, uint32_t ld,
-                                           uint32_t k, bool live) {
-    if constexpr (W4 != 1) return w4_load_w<UW>(base + (size_t)row * ld + k / 2, live);
+                                           uint32_t k, bool live, bool nt = false) {
+    if constexpr (W4 != 1) return w4_load_w<UW>(base + (size_t)row * ld + k / 2, live, nt);
     if (!live) return make_uint4(0, 0, 0, 0);
     const size_t word = (((size_t)(row / 16) * (ld / 32) + k / 64) * 32 + row % 16) * 4 +
                         (k % 64) / 16;
     typedef __attribute__((address_space(1))) const uint64_t* gu64;
     const auto* p = (const uint64_t*)(base + word * 4);
-    const uint64_t lo = UW ? *(gu64)p : *p;
-    const uint64_t hi = UW ? *(gu64)(p + 32) : p[32];
+    const uint64_t lo = UW ? (nt ? __builtin_nontemporal_load((gu64)p) : *(gu64)p)
+                           : (nt ? __builtin_nontemporal_load(p) : *p);
+    const uint64_t hi = UW ? (nt ? __builtin_nontemporal_load((gu64)(p + 32)) : *(gu64)(p + 32))
+                           : (nt ? __builtin_nontemporal_load(p + 32) : p[32]);
     return make_uint4((uint32_t)lo, (uint32_t)hi, (uint32_t)(lo >> 32), (uint32_t)(hi >> 32));
 }
 
@@ -746,7 +776,7 @@ constexpr uint32_t moe_waves(uint32_t ntl, int w4, bool es, bool al, uint32_t fk
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,                        \
     uint16_t* __restrict__ Y, const uint32_t* __restrict__ map, uint32_t T, uint32_t N,         \
     uint32_t n_expert, uint32_t top_k, uint32_t a_ld, uint32_t as_ld, uint32_t y_ld,            \
-    uint32_t mode, const MoeTab tab
+    uint32_t mode, const MoeTab tab, uint32_t ntw
 template <uint32_t MT, uint32_t NTL, uint32_t WGM, uint32_t WGN, int W4 = 0,
           bool ES = false, bool AL = false, bool SK = false, uint32_t FK = kFK, bool UW = false,
           bool RS = false, bool I8 = false, uint32_t NG = 1>
@@ -886,14 +916,14 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
             const uint8_t* wr = ew_wp + (size_t)(ew_ok[p] ? wn0 + r : 0u) * C.w_ld;
             if constexpr (W4) {
                 ew_b4[p] = moe_w4_load<W4, true>(ew_wp, ew_ok[p] ? wn0 + r : 0u,
-                                                C.w_ld, sk, true);
+                                                C.w_ld, sk, true, ntw != 0u);
                 if constexpr (W4 == 4 || W4 == 5)
                     ew_sp[p] = u32_load_w<true>((const uint32_t*)(wr + (C.k >> 1) +
                                                  (W4 == 5 ? (C.k >> 3) : 0) + (sk >> 3)));
                 if constexpr (W4 == 5)
                     ew_hp[p] = u32_load_w<true>((const uint32_t*)(wr + (C.k >> 1) + (sk >> 3)));
             } else
-                ew_b8[p] = stage8_load_w<true>(wr + sk, true);
+                ew_b8[p] = stage8_load_w<true>(wr + sk, true, ntw != 0u);
         }
     }
 
@@ -1321,7 +1351,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                 if constexpr (kUL) bok[p] = ok;
                 if constexpr (W4) {
                     bpre4[p] = moe_w4_load<W4, UW>(Wp, kUL && !ok ? wn0 : wn0 + wr_,
-                                                  w_ld, cc + sk, kUL || ok);
+                                                  w_ld, cc + sk, kUL || ok, ntw != 0u);
                     if constexpr (W4 == 4 || W4 == 5)
                         spre[p] = kUL || ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
                                                 (W4 == 5 ? (K >> 3) : 0) + ((cc + sk) >> 3))) : 0u;
@@ -1329,7 +1359,7 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
                         hpre[p] = kUL || ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
                                                                              ((cc + sk) >> 3))) : 0u;
                 } else
-                    bpre8[p] = stage8_load_w<UW>(wr + cc + sk, kUL || ok);
+                    bpre8[p] = stage8_load_w<UW>(wr + cc + sk, kUL || ok, ntw != 0u);
             }
         };
         /* `s_tok` is settled by the barrier above the run loop and never rewritten, so priming
@@ -1577,7 +1607,7 @@ void moe_gemm_q_kernel(R4D_MOEGQ_PARAMS) {
     if (CH::on) r4d_chain_wait();
     moe_gemm_q_body<MT, NTL, WGM, WGN, W4, ES, AL, SK, FK, UW, RS, I8, NG>(
         Aq, As, c_even, c_odd, c_2, c_3, sorted, off, Y, map, T, N, n_expert, top_k, a_ld, as_ld,
-        y_ld, mode, tab);
+        y_ld, mode, tab, ntw);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_MOEGQ_PARAMS
@@ -1617,7 +1647,7 @@ void moe_gemm_q_kernel(R4D_MOEGQ_PARAMS) {
     const uint8_t* __restrict__ Aq, const float* __restrict__ As, const MoeCls c_even,          \
     const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3, const int32_t* __restrict__ off,    \
     uint16_t* __restrict__ Y, uint32_t T, uint32_t N, uint32_t n_expert, uint32_t G,            \
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab, uint32_t ntw
 /* W2 (abi/rad_w2.h): `w2` is the layer's control block and `mode` bit 5 the tail. The first pass
  * serves the resident experts' tiles (and zeroes the rows past the live count), the tail the
  * misses', each from the ring where its copy has landed; a block of the other kind returns behind
@@ -1820,7 +1850,7 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS, const RadW2L
             const bool ok = (j0 + r) < fc;
             if constexpr (W4) {
                 const uint8_t* wr = Wp + (size_t)(wn0 + r) * w_ld;
-                bpre4[p] = moe_w4_load<W4, UW>(Wp, wn0 + r, w_ld, cc + sk, ok);
+                bpre4[p] = moe_w4_load<W4, UW>(Wp, wn0 + r, w_ld, cc + sk, ok, ntw != 0u);
                 if constexpr (W4 == 4 || W4 == 5)
                     spre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
                                       (W4 == 5 ? (K >> 3) : 0) + ((cc + sk) >> 3))) : 0u;
@@ -1828,7 +1858,8 @@ __device__ __forceinline__ void moe_down_dec_body(R4D_MOEDD_PARAMS, const RadW2L
                     hpre[p] = ok ? u32_load_w<UW>((const uint32_t*)(wr + (K >> 1) +
                                                                     ((cc + sk) >> 3))) : 0u;
             } else
-                bpre8[p] = stage8_load_w<UW>(Wp + (size_t)(wn0 + r) * w_ld + cc + sk, ok);
+                bpre8[p] = stage8_load_w<UW>(Wp + (size_t)(wn0 + r) * w_ld + cc + sk, ok,
+                                             ntw != 0u);
         }
     };
 
@@ -1954,7 +1985,7 @@ __global__ __launch_bounds__(4 * kWave)
 void moe_down_dec_kernel(R4D_MOEDD_PARAMS) {
     if (CH::on) r4d_chain_wait();
     moe_down_dec_body<W4, I8>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G, a_ld,
-                              as_ld, y_ld, mode, tab);
+                              as_ld, y_ld, mode, tab, ntw);
     if (CH::on) r4d_chain_done();
 }
 /* The W2 form: a kernel of its own, so a launch without the operand is the instantiation above. */
@@ -1963,7 +1994,7 @@ __global__ __launch_bounds__(4 * kWave)
 void moe_down_dec_w2_kernel(R4D_MOEDD_PARAMS, const RadW2Layer* w2) {
     if (CH::on) r4d_chain_wait();
     moe_down_dec_body<W4, I8, true>(Aq, As, c_even, c_odd, c_2, c_3, off, Y, T, N, n_expert, G,
-                                    a_ld, as_ld, y_ld, mode, tab, w2);
+                                    a_ld, as_ld, y_ld, mode, tab, ntw, w2);
     if (CH::on) r4d_chain_done();
 }
 #undef R4D_MOEDD_PARAMS
@@ -1984,7 +2015,8 @@ __global__ __launch_bounds__(4 * kWave) void moe_w4_rows_kernel(
     const MoeCls c_even, const MoeCls c_odd, const MoeCls c_2, const MoeCls c_3,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off,
     uint16_t* __restrict__ Y, uint32_t T, uint32_t N, uint32_t n_expert, uint32_t top_k,
-    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab) {
+    uint32_t a_ld, uint32_t as_ld, uint32_t y_ld, uint32_t mode, const MoeTab tab,
+    uint32_t ntw) {
     const uint32_t row = blockIdx.x, n0 = blockIdx.y * 64u;
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
     if (row >= T || n0 >= N) return;
@@ -2020,8 +2052,9 @@ __global__ __launch_bounds__(4 * kWave) void moe_w4_rows_kernel(
         f8v raw = acc_zero();
 #pragma unroll
         for (uint32_t b = 0; b < 2; ++b) {
-            const r4d_moe_u4v words = *((r4d_moe_gu4)Wp +
-                ((size_t)nt * (C.w_ld / 32) + 2 * g + b) * kWave + lane);
+            const r4d_moe_gu4 wq = (r4d_moe_gu4)Wp +
+                ((size_t)nt * (C.w_ld / 32) + 2 * g + b) * kWave + lane;
+            const r4d_moe_u4v words = ntw ? __builtin_nontemporal_load(wq) : *wq;
 #pragma unroll
             for (uint32_t s = 0; s < 4; ++s) {
                 const uint32_t kk = g * kBlock + b * 64 + s * 16 + r4d_fp8::frag_k0(lane);
@@ -3183,6 +3216,8 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                           (a_group != (long long)kBlock ? 8u : 0u) | ((uint32_t)parts << 8);
     MoeTab tabv{};
     for (int i = 0; i < 4; ++i) tabv.v[i] = tab[i];
+    /* K-32: the weight streams go out non-temporal (TH_LOAD_NT) when R4D_NT_WEIGHTS is set. */
+    const uint32_t ntw = (uint32_t)r4d_nt_weights_on();
 
     /* The one-token per-128-scale I4 path needs no LDS tile or run scan. Pins select the original
      * forms, which are also its byte-for-byte regression oracle. Larger row counts retain the
@@ -3196,7 +3231,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (uint32_t)T, (uint32_t)N,
                                (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
             if (emit_rc != RAD_OK) return emit_rc;
             R4D_MOE_CHK();
             return RAD_OK;
@@ -3231,7 +3266,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const uint8_t*)Aq->data, (const float*)As->data, ce, co, c2, c3, \
                                (const int32_t*)off->data, (uint16_t*)Y->data,                    \
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,       \
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv)
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw)
 #define R4D_MOE_DW(CH_)                                                                          \
             emit_rc = R4D_EMIT(stream, (moe_down_dec_w2_kernel<W4, I8, CH_>),                    \
                                dim3((w2_tail ? std::min(slots, rad_w2_tail_tiles((uint32_t)T))   \
@@ -3240,7 +3275,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)off->data, (uint16_t*)Y->data,                    \
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)g2,       \
                                (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld,                  \
-                               mode | (w2_tail ? kModeW2Tail : 0u), tabv, (const RadW2Layer*)w2p)
+                               mode | (w2_tail ? kModeW2Tail : 0u), tabv, ntw, (const RadW2Layer*)w2p)
             if (w2p) { if (chain) R4D_MOE_DW(r4dchain); else R4D_MOE_DW(R4dUnchained); }
             else if (chain) R4D_MOE_DD(r4dchain); else R4D_MOE_DD(R4dUnchained);
 #undef R4D_MOE_DW
@@ -3278,7 +3313,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                            (const int32_t*)sorted->data, (const int32_t*)off->data,
                            (uint16_t*)Y->data, nullptr,
                            (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                           (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                           (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
     } else {
         /* The prefill form is run-aligned when map scratch is present, uniform otherwise (e.g. a
          * caller that never asked the scratch hook); the answer is the same.
@@ -3340,7 +3375,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,          \
                                (uint16_t*)Y->data, (const uint32_t*)map,                         \
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,    \
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv)
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw)
                     emit_rc = dng == 3 ? R4D_MOE_DN(3) : dng == 2 ? R4D_MOE_DN(2) : R4D_MOE_DN(1);
 #undef R4D_MOE_DN
                 }
@@ -3355,7 +3390,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
             } else if (wide_n) {
                 emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, true, true, kFK, true, false, I8, R4dUnchained>),
                                dim3((unsigned)cap, nyw), dim3(8 * kWave), 0,
@@ -3363,7 +3398,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
             } else {
                 emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, 4, 2, 2, W4, false, true, true, kFK, true, false, I8, R4dUnchained>),
                                dim3((unsigned)cap, ny), dim3(4 * kWave), 0,
@@ -3371,7 +3406,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, (const uint32_t*)map,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
             }
         } else if (wide_n) {
             emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, kPrefillCols / 16, 2, 4, W4, false, false, true, kFK, false, false, I8, R4dUnchained>),
@@ -3381,7 +3416,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, nullptr,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
         } else {
             emit_rc = R4D_EMIT(stream, (moe_gemm_q_kernel<kPrefillRows / 16, 4, 2, 2, W4, false, false, true, kFK, false, false, I8, R4dUnchained>),
                                dim3((unsigned)((T + kPrefillRows - 1) / kPrefillRows), ny),
@@ -3390,7 +3425,7 @@ static int moe_gemm_launch(const RadArgs* a, RadStream stream, int ncls = 2) {
                                (const int32_t*)sorted->data, (const int32_t*)off->data,
                                (uint16_t*)Y->data, nullptr,
                                (uint32_t)T, (uint32_t)N, (uint32_t)n_expert, (uint32_t)top_k,
-                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv);
+                               (uint32_t)a_ld, (uint32_t)as_ld, (uint32_t)y_ld, mode, tabv, ntw);
         }
     }
     if (emit_rc != RAD_OK) return emit_rc;

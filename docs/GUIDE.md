@@ -5224,6 +5224,7 @@ process, so that a restart policy brings the server back; `0` turns that off.
 | `HF_TOKEN` | for `scripts/hfget.sh` and `model: <owner/name>` on a gated or private repo |
 | `XDG_CACHE_HOME` | where `model: <owner/name>` fetches to without `server.download-dir` (`$XDG_CACHE_HOME/radiance/hf`, else `~/.cache/radiance/hf`) |
 | `R4D_AR_MAX_BLOCKS` | a ceiling on libr4d's collective block counts, for two tensor-parallel engines on one set of cards; set it in both (below). The MoE models' hyper-connection gathers keep the minimum their LDS table needs. Unset, nothing changes |
+| `R4D_NT_WEIGHTS` | set (any value but `0`) and the decode GEMMs and the MoE fetch their large read-once weight streams with a non-temporal hint (gfx12's TH_LOAD_NT), so a step's weights pass the R9700's MALL without evicting the activations, KV latents and tables it re-reads. Scales, activations, the KV cache and the code tables stay temporal; the bits read are the same. Unset, nothing changes |
 
 **Two engines on one set of cards.** Every block of a libr4d collective spins until its twin on the
 peer card has pushed, and a prefill-sized fused all-reduce launches more blocks than a card holds at

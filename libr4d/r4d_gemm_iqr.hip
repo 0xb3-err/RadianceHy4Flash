@@ -1045,6 +1045,7 @@ Ctx ctx_of(const Operands& g) {
     c.nkb = (uint32_t)g.nkb;
     const Form f = form(g.word);
     c.run_tiles = is_trellis(f.kind) ? (1u << f.lrun) / 16u : 1u;
+    c.nt = (uint32_t)r4d_nt_weights_on();   /* K-32: the codes ride TH_LOAD_NT when the flag is set */
     return c;
 }
 

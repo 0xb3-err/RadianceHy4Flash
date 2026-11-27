@@ -194,6 +194,18 @@ static inline int r4d_trace_on(void) {
     if (on < 0) { const char* e = std::getenv("RAD_R4D_TRACE"); on = (e && *e && *e != '0'); }
     return on;
 }
+/* K-32: non-temporal streaming of the large read-once weight tensors (R4D_NT_WEIGHTS=1).
+ * A decode step streams its weights through the MALL once and evicts the activations, KV
+ * latents and small tables the step re-reads; with the flag set the weight fetches of the
+ * decode GEMMs and the MoE go out with a non-temporal hint (gfx12's TH_LOAD_NT) and do not
+ * allocate. Scales, activations, the KV cache and the code tables stay temporal. The default
+ * is off: the loads are the ordinary temporal ones, the behaviour today. */
+static inline int r4d_nt_weights_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("R4D_NT_WEIGHTS"); on = (e && *e && *e != '0'); }
+    return on;
+}
+
 static inline int r4d_refused(int code, const char* file, int line) {
     if (r4d_trace_on()) std::fprintf(stderr, "[r4d] %s:%d refused -> %d\n", file, line, code);
     return code;

@@ -43,6 +43,7 @@ struct Ctx {
     const int8_t* tab;      /* the form's table, staged in LDS */
     uint32_t N, nkb;
     uint32_t run_tiles;     /* a trellis run's 16-row tiles */
+    uint32_t nt;            /* K-32: fetch the codes non-temporally (TH_LOAD_NT); 0 = temporal */
 };
 
 /* The LDS tile a unit is transposed through: 16 rows of 128 bytes and 8 of padding, so the sixteen
@@ -79,26 +80,68 @@ __device__ __forceinline__ uint32_t pack4(uint32_t p01, uint32_t p23) {
     return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 }
 
-template <uint32_t N>
-__device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live) {
-#pragma unroll
-    for (uint32_t i = 0; i < N; ++i) d[i] = 0u;
-    if (!live) return;
+/* K-32: __builtin_nontemporal_load takes native vectors; HIP's uint4/uint3/uint2 are class
+ * types. These carry the same payload and lower to the same b128/b96/b64 global loads. */
+typedef unsigned r4d_nt_u4 __attribute__((ext_vector_type(4)));
+typedef unsigned r4d_nt_u3 __attribute__((ext_vector_type(3)));
+typedef unsigned r4d_nt_u2 __attribute__((ext_vector_type(2)));
+/* K-32: the NT flavour fetches through address_space(1). The weight buffer is a global
+ * allocation, and a global-space load lowers to global_load_b128 th:TH_LOAD_NT -- a different
+ * opcode from the generic flat_load, so the two flavours cannot be merged back into one plain
+ * load (measured: while both sat in the generic space, even the branch-around-bodies form
+ * emitted zero TH_LOAD_NT in the iqr decode kernels; the UW weight path of r4d_moe.hip is the
+ * pattern this copies). */
+/* K-32: launder the address through an empty asm so the value base analysis cannot see it as
+ * the same base as the temporal path's pointer. Without this GVN merges the two loads back
+ * into one plain load and drops the !nontemporal metadata (measured: the final IR of
+ * r4d_gemm_iqr.hip carried zero nontemporal loads with the plain AS cast alone). */
+__device__ __forceinline__ const uint8_t* r4d_nt_launder(const uint8_t* p) {
+    uint32_t lo = (uint32_t)(uintptr_t)p, hi = (uint32_t)((uint64_t)(uintptr_t)p >> 32);
+    asm("" : "+v"(lo), "+v"(hi));   /* AMDGPU has no 64-bit asm constraint; two opaque halves */
+    return (const uint8_t*)(uintptr_t)(((uint64_t)hi << 32) | lo);
+}
+
+typedef __attribute__((address_space(1))) const r4d_nt_u4* r4d_gu4;
+typedef __attribute__((address_space(1))) const r4d_nt_u3* r4d_gu3;
+typedef __attribute__((address_space(1))) const r4d_nt_u2* r4d_gu2;
+typedef __attribute__((address_space(1))) const uint32_t*  r4d_gu32;
+
+/* `nt` (K-32) issues the fetch with the non-temporal hint -- gfx12's TH_LOAD_NT -- so a read-once
+ * weight stream passes through the MALL without allocating; the dwords read are the same. The
+ * branch wraps the whole body: a per-load `nt ? nontemporal : temporal` select folds back into a
+ * single plain load in these kernels (measured: the select form emitted zero TH_LOAD_NT in the
+ * iqr decode kernels), so the two flavours must sit in separate bodies. */
+template <uint32_t N, bool NT>
+__device__ __forceinline__ void load_dw_body(uint32_t (&d)[N], const uint8_t* p) {
+    if constexpr (NT) p = r4d_nt_launder(p);
     uint32_t i = 0;
 #pragma unroll
     for (; i + 4u <= N; i += 4u) {
-        const uint4 v = *(const uint4*)(p + 4 * i);
+        const r4d_nt_u4 v = NT ? __builtin_nontemporal_load((r4d_gu4)(p + 4 * i))
+                               : *(const r4d_nt_u4*)(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z; d[i + 3] = v.w;
     }
     if constexpr (N % 4u == 3u) {
-        const uint3 v = *(const uint3*)(p + 4 * i);
+        const r4d_nt_u3 v = NT ? __builtin_nontemporal_load((r4d_gu3)(p + 4 * i))
+                               : *(const r4d_nt_u3*)(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z;
     } else if constexpr (N % 4u == 2u) {
-        const uint2 v = *(const uint2*)(p + 4 * i);
+        const r4d_nt_u2 v = NT ? __builtin_nontemporal_load((r4d_gu2)(p + 4 * i))
+                               : *(const r4d_nt_u2*)(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y;
     } else if constexpr (N % 4u == 1u) {
-        d[i] = *(const uint32_t*)(p + 4 * i);
+        d[i] = NT ? __builtin_nontemporal_load((r4d_gu32)(p + 4 * i))
+                  : *(const uint32_t*)(p + 4 * i);
     }
+}
+
+template <uint32_t N>
+__device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live,
+                                        bool nt = false) {
+#pragma unroll
+    for (uint32_t i = 0; i < N; ++i) d[i] = 0u;
+    if (!live) return;
+    if (nt) load_dw_body<N, true>(d, p); else load_dw_body<N, false>(d, p);
 }
 
 /* The bf16 bits of x rounded to nearest even, as the host relayout and libquant round. */
@@ -259,11 +302,11 @@ struct Dec {
         constexpr size_t ub = 4u * LANE_BITS;
         const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
         if constexpr (ALIGNED) {
-            load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+            load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live, c.nt != 0u);
         } else {
             const uint32_t off = lane * (LANE_BITS / 8u);   /* LANE_BITS is whole bytes */
             uint32_t w[ND];
-            load_dw<ND>(w, unit + (off & ~3u), live);
+            load_dw<ND>(w, unit + (off & ~3u), live, c.nt != 0u);
             const uint32_t sh = (off & 3u) * 8u;
 #pragma unroll
             for (uint32_t i = 0; i < ND; ++i)
@@ -277,7 +320,17 @@ struct Dec {
             const uint32_t* up = (const uint32_t*)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+        for (uint32_t e = 0; e < 4; ++e) r.p[e] = 0u;
+        if (live) {
+            if (c.nt) {
+                const r4d_gu32 ug = (r4d_gu32)r4d_nt_launder((const uint8_t*)up);
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = __builtin_nontemporal_load(ug + pdw(e));
+            } else {
+#pragma unroll
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = up[pdw(e)];
+            }
+        }
         } else {
             r.p[0] = 0u;
         }
