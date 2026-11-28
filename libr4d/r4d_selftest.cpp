@@ -22085,6 +22085,20 @@ static void mla_sink_i8_check(const Plugin& pl, bool sel, int64_t heads,
         ok(label.c_str(), false, "kernel missing");
         return;
     }
+    /* The shape hook is host code over the ABI, and it is what a binder sizes the cache from: the
+     * cache operand is the int8 byte row with `kv_dtype i8` and the bf16 columns without it. */
+    {
+        RadOpdDesc d8{}, db{};
+        const bool d8ok = row->opd_shape(o8.ps.data(), (int)o8.ps.size(), 2, &d8) == RAD_OK,
+                   dbok = row->opd_shape(ob.ps.data(), (int)ob.ps.size(), 2, &db) == RAD_OK;
+        const bool good = d8ok && dbok && d8.dtype == RAD_I8 && d8.shape[3] == row8 &&
+                          db.dtype == RAD_BF16 && db.shape[3] == L + R;
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%s %d/%lld %d/%lld",
+                      good ? "ok" : "want", (int)d8.dtype, (long long)d8.shape[3],
+                      (int)db.dtype, (long long)db.shape[3]);
+        ok(fmt("%s: the cache operand's row", label.c_str()).c_str(), good, buf);
+    }
     std::vector<uint8_t> gb, g8;
     if (!sink_device(pl, row, ob, 0, gb) || !sink_device(pl, row, o8, 0, g8)) {
         ok(label.c_str(), false, "device launch failed");
