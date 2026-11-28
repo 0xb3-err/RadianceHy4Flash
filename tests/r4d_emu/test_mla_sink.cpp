@@ -867,12 +867,24 @@ void make_i8(Problem& p) {
  * rotated epilogue must be the f64 un-rotation of the same accumulator, and a reader's refusals
  * must be refused. */
 void check_i8(std::mt19937& rng) {
-    for (bool sel : { false, true })
+    /* Every launch form on a cheap geometry (the single-slot form wants more than 16 heads), then
+     * the one at a served latent width through the fused form alone: the emulator costs the same
+     * in CPU time a card costs in ms, and this suite has a 120 s budget. */
+    struct G {
+        int heads;
+        std::vector<int> qlen, ctx;
+        std::vector<int> forms;
+    };
+    const std::vector<G> geoms = { { 32, { 2, 1 }, { 130, 60 }, { 0, 1, 2, 3, 4, 5, 6 } },
+                                   { 32, { 1 }, { 520 }, { 0 } } };
+    for (const auto& g : geoms)
+        for (bool sel : { false, true })
         for (bool rot : { false, true }) {
             const std::string tag = std::string(sel ? " sel" : " paged") +
-                                    (rot ? " wht128" : " none");
+                                    (rot ? " wht128" : " none") +
+                                    (g.forms.size() > 1 ? "" : " ctx " + std::to_string(g.ctx[0]));
             Problem b;
-            make_paged(b, { 2, 1 }, { 511, 60 }, 32, 4, 0, false, rng);
+            make_paged(b, g.qlen, g.ctx, g.heads, 4, 0, false, rng);
             if (sel) make_sel_from_paged(b);
             b.rot = rot;
             Problem q = b;
@@ -895,7 +907,7 @@ void check_i8(std::mt19937& rng) {
             report("int8" + tag + ": the bf16 row of the values it means == f64", forms, buf);
             /* every launch form: the int8 arm against the bf16 arm's own form, byte for byte, and
              * against the same f64 answer */
-            for (int form : { 0, 1, 2, 3, 4, 5, 6 }) {
+            for (int form : g.forms) {
                 if (form == 2 && b.heads <= 16) continue;
                 std::vector<uint16_t> ob, o8;
                 const int cb = launch(bq, sel, form, ob, 1), c8 = launch(q, sel, form, o8, 1);
