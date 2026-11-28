@@ -929,7 +929,7 @@ int64_t PrefixCache::drop_stragglers(int64_t loan_goal, bool recheck) {
  * `max_blocks` of them, so it lowers the held top as far as its budget reaches. They are moved
  * lowest first: the free list hands out its lowest id, so ascending sources get ascending
  * destinations and a run of neighbours stays a run on both sides, one copy for the engine
- * (Engine::compact_issue) instead of one a block. */
+ * (issue_block_copies, runtime/kvmove.h) instead of one a block. */
 int64_t PrefixCache::plan_compaction(int64_t max_blocks, std::vector<Move>* out) {
     if (!enabled_ || !kv_ || !out || max_blocks <= 0) return 0;
     if (tiers_ && tiers_->host_on()) return 0;

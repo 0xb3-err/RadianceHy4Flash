@@ -9,11 +9,22 @@
  * copies on every rank's compute stream (runtime/kvmove.h) and records an event per rank. A test
  * drives every branch with hooks of its own.
  *
+ * Where it acts: only with the prefix cache's host tier off (`prefix-cache-mib: 0`), where finished
+ * conversations stay in VRAM and the pool evicts. With the tier on (the served configs' 16384 MiB)
+ * an entry above the holes is written back and dropped for the loan instead (drop_clean), and
+ * PrefixCache::plan_compaction moves nothing, by design.
+ *
  * One tick, under the scheduler's lock, once per loan tick:
  *   1. a pass in flight: while any rank's copy is pending, nothing else happens; once all have
  *      landed, the sources go back to the free list (KVManager::release_block); on a device fault,
  *      or on a pass that could not be issued, everything issued is drained, the moved entries are
- *      forgotten (their new blocks may hold nothing), the sources released and compaction stops;
+ *      forgotten (their new blocks may hold nothing), the sources released and compaction stops.
+ *      A sequence that adopted a moved block from a lookup during the pass keeps it: a fault the
+ *      event reports is a device fault, which the engine does not survive (spec §17, rad_device.h)
+ *      -- the copies ran on the compute stream, so the step that would read that block fails on
+ *      the same wedged queue and the engine exits before any output is served from it. A pass that
+ *      could not be issued has had no step behind it read the destinations: the drain completes
+ *      before anything else is enqueued, and only entries the cache holds alone moved;
  *   2. otherwise a new pass is planned when all of these hold:
  *      - pressure: the prefix cache has evicted since the pool was last compact (a pool that
  *        backs its worst case packs from the bottom and is never walked);

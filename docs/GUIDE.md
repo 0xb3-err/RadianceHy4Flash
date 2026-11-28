@@ -2313,6 +2313,14 @@ models:
   conversation's block ids and cannot move to a host slot (`docs/KV-STREAMING.md` §3.8).
 - `prefix-cache-ttl: S`: seconds an unused conversation is kept (default 3600); `0` keeps it until
   the memory is wanted.
+- With the host tier off (`prefix-cache-mib: 0`) under `placement: expert_tiered`, a pool that
+  evicts leaves free blocks under conversations held high, which the expert slab's loan cannot
+  reach. The engine then moves the highest cache-only blocks down into them, between bursts of
+  admission, so the loan can lend the space (M-15b; `/stats` `kv_loan.compacted` counts the
+  blocks moved). It runs only after an eviction, once the free space under the highest held block
+  is at least `RADIANCE_KV_COMPACT_MIB` (environment, default 256; `0` turns it off), at most
+  `RADIANCE_KV_COMPACT_BLOCKS` blocks a pass (default 1024). Nothing is evicted by a move. With the
+  tier on it does nothing: finished conversations go to host memory instead.
 - `prefix-cache-dir: DIR` keeps the cache across restarts (off by default; needs `prefix-cache-mib`).
   At runtime nothing changes: the cache lives in VRAM, the host tier and the snapshot store as above.
   On a clean stop (SIGTERM, `stopping: draining in-flight requests`) every entry with a host copy and
