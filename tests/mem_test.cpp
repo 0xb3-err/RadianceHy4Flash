@@ -13,6 +13,7 @@
 #include "mem/pools.h"
 #include "mem/prefix.h"
 #include "mem/vram_budget.h"
+#include "mem/kvcompact.h"
 #include "mem/kvtier.h"
 #include "mem/pcstore.h"
 #include "device/device.h"
@@ -5507,6 +5508,245 @@ TEST(a_compaction_copy_moves_every_layer_of_a_block_and_coalesces_runs) {
     CHECK_EQ(issue_block_copies(e.kv, { { G_FULL, (int32_t)p->pool_blocks(), 0 } }, st),
              (int64_t)RAD_E_INVAL);
     rad_stream_destroy(st);
+}
+
+/* ------------------------------------------------------------------ KvCompactor (M-15b) */
+
+/* The device a compaction pass runs on, as the engine's hooks present it: what was issued, how
+ * often everything was drained, and the answer landed() gives, which each test sets. */
+struct FakeCompactDevice {
+    int issued = 0, drains = 0, queries = 0;
+    bool issue_ok = true;
+    int landed = 0;
+    int64_t ceiling = int64_t(1) << 40;
+    std::vector<BlockCopy> last;
+    KvCompactor::Hooks hooks() {
+        KvCompactor::Hooks h;
+        h.issue = [this](const std::vector<BlockCopy>& c) { ++issued; last = c; return issue_ok; };
+        h.landed = [this]() { ++queries; return landed; };
+        h.drain = [this]() { ++drains; };
+        h.slab_ceiling = [this]() { return ceiling; };
+        return h;
+    }
+};
+
+/* A pool with 100 blocks of holes (200 KiB at this fixture's 2 KiB block) under 100 cached
+ * blocks. `evicted` makes the holes by an eviction (an older conversation, oldest first), else
+ * by a sequence that held the bottom and finished, which evicts nothing. */
+struct CompactCase {
+    Fixture f;
+    FakeCompactDevice dev;
+    KvCompactor c;
+    std::vector<int32_t> newer = tok_run(5000, 16 * 100 + 16);
+    int build(bool evicted, int64_t min_bytes = 64 << 10, int64_t max_blocks = 1 << 20) {
+        int st = f.build(/*with_linear=*/false, 0);
+        if (st < 0) return st;
+        if (evicted) {
+            publish(f, 1, tok_run(1000, 16 * 100 + 16), 16 * 100);
+            f.kv.free_sequence(1);
+        } else {
+            st = f.kv.add_sequence(9);
+            if (st >= 0) st = f.kv.ensure(9, 16 * 100);
+            if (st < 0) return st;
+        }
+        publish(f, 2, newer, 16 * 100);
+        f.kv.free_sequence(2);
+        /* Configured before the eviction, as the engine configures at its first loan tick: the
+         * compactor counts evictions from there. */
+        KvCompactConfig cfg;
+        cfg.min_bytes = min_bytes;
+        cfg.max_blocks = max_blocks;
+        c.configure(cfg, &f.kv, &f.pc, dev.hooks());
+        if (evicted) { if (f.pc.evict_lru(100) != 100) return RAD_E_STATE; }
+        else f.kv.free_sequence(9);
+        return RAD_OK;
+    }
+    int64_t holes() const {
+        const KVManager::SpareSplit s = f.kv.spare_split();
+        return (s.held_top - s.held) * s.block_bytes;
+    }
+    int64_t hit() { return f.pc.lookup(newer, {}).n_attn_tokens; }
+};
+
+TEST(the_compaction_switches_read_as_the_engine_reads_them) {
+    const KvCompactConfig d = kv_compact_config(nullptr, nullptr);
+    CHECK_EQ(d.min_bytes, int64_t(256) << 20);
+    CHECK_EQ(d.max_blocks, (int64_t)1024);
+    CHECK(d.on());
+    const KvCompactConfig e = kv_compact_config("", "");
+    CHECK_EQ(e.min_bytes, d.min_bytes);
+    CHECK_EQ(e.max_blocks, d.max_blocks);
+    const KvCompactConfig s = kv_compact_config("64", "16");
+    CHECK_EQ(s.min_bytes, int64_t(64) << 20);
+    CHECK_EQ(s.max_blocks, (int64_t)16);
+    CHECK(!kv_compact_config("0", nullptr).on());
+    CHECK(!kv_compact_config(nullptr, "0").on());
+    /* Not a number, negative, or trailing junk: off, never a threshold nobody asked for. */
+    CHECK(!kv_compact_config("lots", nullptr).on());
+    CHECK(!kv_compact_config("-5", nullptr).on());
+    CHECK(!kv_compact_config("64MiB", nullptr).on());
+    CHECK(!kv_compact_config(nullptr, "1e3").on());
+}
+
+TEST(a_compactor_that_is_switched_off_touches_nothing) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/0));
+    CHECK(!x.c.on());
+    CHECK(x.c.tick() == KvCompactor::Tick::Off);
+    CHECK_EQ(x.dev.issued, 0);
+    /* A missing hook is no device: off as well. */
+    CompactCase y;
+    CHECK_OK(y.build(/*evicted=*/true));
+    KvCompactor::Hooks h = y.dev.hooks();
+    h.drain = nullptr;
+    y.c.configure(KvCompactConfig{ 64 << 10, 1024 }, &y.f.kv, &y.f.pc, h);
+    CHECK(y.c.tick() == KvCompactor::Tick::Off);
+    CHECK_EQ(y.dev.issued, 0);
+}
+
+/* Holes alone are not pressure: a pool whose holes came from a sequence that finished, with
+ * nothing evicted, is never walked. The first eviction latches it. */
+TEST(a_compactor_waits_for_an_eviction_before_it_moves_anything) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/false));
+    REQUIRE(x.holes() >= (int64_t)(64 << 10));
+    CHECK_EQ(x.f.pc.stats().evictions, 0);
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(!x.c.pressure());
+    CHECK_EQ(x.f.pc.evict_lru(1), 1);
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+/* One pass from issue to release: the sources stay held while any rank's copy is pending, so the
+ * held top does not move; once every rank has landed they go back, the top comes down, and every
+ * entry is still a hit at its new blocks. */
+TEST(a_compaction_pass_gives_its_sources_back_only_once_every_copy_has_landed) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    const KVManager::SpareSplit before = x.f.kv.spare_split();
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    REQUIRE_EQ(x.dev.last.size(), (size_t)100);
+    CHECK(x.c.in_flight());
+    for (const BlockCopy& b : x.dev.last) {
+        CHECK(b.dst_block < b.src_block);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 1);   /* reserved */
+    }
+    x.dev.landed = 0;
+    CHECK(x.c.tick() == KvCompactor::Tick::Waiting);
+    CHECK(x.c.tick() == KvCompactor::Tick::Waiting);
+    CHECK_EQ(x.dev.issued, 1);                                     /* no second pass meanwhile */
+    CHECK_EQ(x.f.kv.held_top_blocks(G_FULL), before.held_top);
+    CHECK_EQ(x.c.stats().passes, 0);
+
+    x.dev.landed = 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Landed);
+    CHECK(!x.c.in_flight());
+    for (const BlockCopy& b : x.dev.last) CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 0);
+    CHECK(x.f.kv.held_top_blocks(G_FULL) < before.held_top);
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 100);
+    CHECK_EQ(x.c.stats().passes, 1);
+    CHECK_EQ(x.c.stats().moved, 100);
+    CHECK_EQ(x.dev.drains, 0);
+    CHECK_EQ(x.hit(), 16 * 100);
+    /* Compact now: under the bar, so the pressure is spent and the next tick does nothing. */
+    CHECK(!x.c.pressure());
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+/* A pass is at most max_blocks; a pool still over the bar after one lands plans the next in the
+ * same tick. */
+TEST(a_pool_far_over_the_bar_compacts_a_bounded_pass_a_tick) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/16 << 10, /*max_blocks=*/40));
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.last.size(), (size_t)40);
+    x.dev.landed = 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);   /* landed, and the next pass at once */
+    CHECK_EQ(x.c.stats().passes, 1);
+    CHECK_EQ(x.dev.issued, 2);
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 3);
+    CHECK(x.c.tick() == KvCompactor::Tick::Landed);   /* 100 moved; under the bar */
+    CHECK_EQ(x.c.stats().moved, 100);
+    CHECK_EQ(x.hit(), 16 * 100);
+}
+
+TEST(holes_under_the_bar_are_left_alone_until_the_next_eviction) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/1 << 20));   /* 1 MiB against 200 KiB */
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(!x.c.pressure());                                       /* spent until an eviction */
+}
+
+/* Space the slab has no slot for would sit empty: with the ceiling at the spare the pass waits,
+ * and the pressure stays for when the slab can take it. */
+TEST(a_compaction_waits_while_the_slab_could_not_use_the_space) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    x.dev.ceiling = x.f.kv.spare_split().spare_tokens;
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(x.c.pressure());
+    x.dev.ceiling = x.f.kv.spare_split().spare_tokens + 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+}
+
+/* Blocks a running sequence reads cannot move: the pass finds nothing and spends the pressure,
+ * so the resident list is not walked again every tick. */
+TEST(a_pass_with_nothing_it_may_move_spends_the_pressure) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    CHECK_OK(x.f.kv.add_sequence(3));
+    std::vector<std::vector<int32_t>> bo;
+    CHECK_EQ(x.f.pc.lookup(x.newer, {}, &bo).n_attn_tokens, 16 * 100);
+    CHECK_OK(x.f.kv.adopt(3, G_FULL, bo[0], 16 * 100));            /* every block shared */
+    CHECK(x.c.tick() == KvCompactor::Tick::Idle);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(!x.c.pressure());
+}
+
+/* The two failures. Nothing says which copies ran, so the compactor drains every rank before a
+ * block changes hands, forgets the moved entries (a hit would read a destination that may hold
+ * nothing), releases every block and stops. */
+TEST(a_pass_that_could_not_be_issued_is_drained_forgotten_and_stops_the_compactor) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    x.dev.issue_ok = false;
+    CHECK(x.c.tick() == KvCompactor::Tick::Failed);
+    CHECK_EQ(x.dev.drains, 1);
+    CHECK(!x.c.on());
+    CHECK(!x.c.in_flight());
+    CHECK_EQ(x.c.stats().failures, 1);
+    CHECK_EQ(x.hit(), 0);
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 0);
+    CHECK(x.c.tick() == KvCompactor::Tick::Off);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+TEST(a_pass_the_device_failed_is_drained_forgotten_and_stops_the_compactor) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    const std::vector<BlockCopy> moved = x.dev.last;
+    x.dev.landed = RAD_E_DEVICE;
+    CHECK(x.c.tick() == KvCompactor::Tick::Failed);
+    CHECK_EQ(x.dev.drains, 1);
+    CHECK(!x.c.on());
+    CHECK_EQ(x.c.stats().failures, 1);
+    CHECK_EQ(x.c.stats().passes, 0);
+    /* No hit on a destination whose copy may not have run. */
+    CHECK_EQ(x.hit(), 0);
+    for (const BlockCopy& b : moved) {
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 0);
+        CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.dst_block), 0);
+    }
+    CHECK_EQ(x.f.kv.held_blocks(G_FULL), 0);
+    CHECK(x.c.tick() == KvCompactor::Tick::Off);
 }
 
 TEST(a_recomputed_shared_prefix_keeps_its_original_host_copy_and_snapshot) {
