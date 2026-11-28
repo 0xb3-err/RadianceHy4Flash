@@ -2570,6 +2570,8 @@ void Engine::compact_tick() {
             for (auto& r : ranks_) c = std::max(c, r->mover.loan_ceiling(Mover::kLendKV));
             return c;
         };
+        /* loan_tick holds the scheduler's lock (sched_.hold()) for the whole tick. */
+        h.busy = [this]() { return sched_.admitting_locked(); };
         compactor_.configure(cfg, &ranks_[0]->kv, &ranks_[0]->prefix, std::move(h));
         if (compactor_.on())
             RAD_INFO("kv loan: compaction on above %lld MiB of holes under eviction pressure, at "

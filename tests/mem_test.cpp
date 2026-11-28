@@ -5517,6 +5517,7 @@ TEST(a_compaction_copy_moves_every_layer_of_a_block_and_coalesces_runs) {
 struct FakeCompactDevice {
     int issued = 0, drains = 0, queries = 0;
     bool issue_ok = true;
+    bool busy = false;
     int landed = 0;
     int64_t ceiling = int64_t(1) << 40;
     std::vector<BlockCopy> last;
@@ -5526,6 +5527,7 @@ struct FakeCompactDevice {
         h.landed = [this]() { ++queries; return landed; };
         h.drain = [this]() { ++drains; };
         h.slab_ceiling = [this]() { return ceiling; };
+        h.busy = [this]() { return busy; };
         return h;
     }
 };
@@ -5602,6 +5604,11 @@ TEST(a_compactor_that_is_switched_off_touches_nothing) {
     y.c.configure(KvCompactConfig{ 64 << 10, 1024 }, &y.f.kv, &y.f.pc, h);
     CHECK(y.c.tick() == KvCompactor::Tick::Off);
     CHECK_EQ(y.dev.issued, 0);
+    KvCompactor::Hooks nb = y.dev.hooks();
+    nb.busy = nullptr;                         /* no way to see admission: off, never blind */
+    y.c.configure(KvCompactConfig{ 64 << 10, 1024 }, &y.f.kv, &y.f.pc, nb);
+    CHECK(!y.c.on());
+    CHECK_EQ(y.dev.issued, 0);
 }
 
 /* Holes alone are not pressure: a pool whose holes came from a sequence that finished, with
@@ -5673,6 +5680,41 @@ TEST(a_pool_far_over_the_bar_compacts_a_bounded_pass_a_tick) {
     CHECK(x.c.tick() == KvCompactor::Tick::Landed);   /* 100 moved; under the bar */
     CHECK_EQ(x.c.stats().moved, 100);
     CHECK_EQ(x.hit(), 16 * 100);
+}
+
+/* A pass takes free blocks and lends what it frees, so it waits while admission is busy (a request
+ * waiting, or one still placing its prompt) and keeps its pressure for the first quiet tick. M-15b
+ * measured passes running through a burst of returning conversations as fewer resume hits. */
+TEST(a_compaction_pass_waits_for_admission_to_go_quiet) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true));
+    x.dev.busy = true;
+    CHECK(x.c.tick() == KvCompactor::Tick::Deferred);
+    CHECK(x.c.tick() == KvCompactor::Tick::Deferred);
+    CHECK_EQ(x.dev.issued, 0);
+    CHECK(x.c.pressure());                     /* kept for after the burst */
+    x.dev.busy = false;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 1);
+}
+
+/* A pass already in flight when admission turns busy still lands and gives its sources back; only
+ * the next one waits. */
+TEST(a_pass_in_flight_lands_while_admission_is_busy_and_the_next_one_waits) {
+    CompactCase x;
+    CHECK_OK(x.build(/*evicted=*/true, /*min_bytes=*/16 << 10, /*max_blocks=*/40));
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    const std::vector<BlockCopy> first = x.dev.last;
+    x.dev.busy = true;
+    x.dev.landed = 1;
+    CHECK(x.c.tick() == KvCompactor::Tick::Landed);
+    CHECK_EQ(x.c.stats().passes, 1);
+    for (const BlockCopy& b : first) CHECK_EQ(x.f.kv.block_refcount(G_FULL, b.src_block), 0);
+    CHECK_EQ(x.dev.issued, 1);                 /* no second pass while busy */
+    CHECK(x.c.tick() == KvCompactor::Tick::Deferred);
+    x.dev.busy = false;
+    CHECK(x.c.tick() == KvCompactor::Tick::Issued);
+    CHECK_EQ(x.dev.issued, 2);
 }
 
 TEST(holes_under_the_bar_are_left_alone_until_the_next_eviction) {

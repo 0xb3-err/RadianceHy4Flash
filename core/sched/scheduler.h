@@ -287,6 +287,11 @@ public:
     }
     /* The same lock, held for the rest of the caller's scope. */
     [[nodiscard]] std::unique_lock<std::mutex> hold() { return std::unique_lock<std::mutex>(mu_); }
+    /* True while a request waits for admission or a running one still has prompt to place: the
+     * pool is about to be asked for blocks. The caller holds the lock (hold()). The KV loan's
+     * compaction (M-15b, KvCompactor's `busy` hook) plans no pass while this holds, since a pass
+     * takes free blocks and lends space at the moment admission wants them. */
+    bool admitting_locked() const;
 
     /* ---------------------------------------------------------- work the device still owes
      *

@@ -33,7 +33,7 @@ void KvCompactor::configure(const KvCompactConfig& cfg, KVManager* kv, PrefixCac
     pc_ = pc;
     hooks_ = std::move(hooks);
     on_ = cfg_.on() && kv_ && pc_ && pc_->enabled() && hooks_.issue && hooks_.landed &&
-          hooks_.drain && hooks_.slab_ceiling;
+          hooks_.drain && hooks_.slab_ceiling && hooks_.busy;
     pressure_ = false;
     evictions_seen_ = pc_ ? pc_->stats().evictions : 0;
     moving_.clear();
@@ -79,6 +79,7 @@ KvCompactor::Tick KvCompactor::tick() {
     const int64_t holes = std::max<int64_t>(s.held_top - s.held, 0) * s.block_bytes;
     if (holes < cfg_.min_bytes) { pressure_ = false; return quiet; }
     if (hooks_.slab_ceiling() <= s.spare_tokens) return quiet;
+    if (hooks_.busy()) return landed ? Tick::Landed : Tick::Deferred;
 
     std::vector<PrefixCache::Move> moves;
     if (pc_->plan_compaction(cfg_.max_blocks, &moves) <= 0) {

@@ -22,6 +22,10 @@
  *      - the expert slab wants more than the loan reaches now: `slab_ceiling()` is above the
  *        spare, both in the KV lender's measure, tokens (Mover::set_loan(kLendKV, ...) takes the
  *        offer KVManager::spare_tokens() gave);
+ *      - no request is waiting for admission or still placing its prompt (`busy()`): a pass takes
+ *        free blocks and lends what it frees at the moment admission wants them, which measured
+ *        as fewer resume hits and a higher resume TTFT when passes ran through a burst of
+ *        returning conversations (measurements/M-15b.md). The pressure is kept for after it;
  *      - the pass finds something to move; one that finds nothing also clears the pressure. */
 #pragma once
 #include "mem/kv.h"
@@ -57,10 +61,15 @@ public:
         /* The loan, in KV tokens, that would cover every slot the expert slabs carved from the
          * KV lender: the most over the ranks (Mover::loan_ceiling(kLendKV)). */
         std::function<int64_t()> slab_ceiling;
+        /* True while the pool is about to be asked for blocks: a request waiting for admission
+         * or one still placing its prompt (Scheduler::admitting_locked). No pass is planned
+         * then; a pass already in flight still lands. */
+        std::function<bool()> busy;
     };
     enum class Tick {
         Off,        /* compaction is off (config, no cache, or stopped by a failure) */
         Idle,       /* nothing to do this tick */
+        Deferred,   /* a pass is due but admission is busy; it waits for a quiet tick */
         Waiting,    /* a pass is in flight */
         Landed,     /* the pass in flight landed; its sources went back this tick */
         Issued,     /* a new pass was issued */
