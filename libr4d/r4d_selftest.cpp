@@ -22032,6 +22032,97 @@ static void mla_sink_check(const Plugin& pl, bool sel, int64_t heads, std::vecto
     }
     dlclose(ref);
 }
+/* X-07b: the int8 reader on the card. The bf16 cache `sink_ops` filled is quantised into the
+ * latent int8 row (a block scale, codes, the rotary columns verbatim) and that same cache rewritten
+ * to exactly `f32_to_bf16(scale * code)`: the two launches read the same numbers down two paths, so
+ * they must produce the same bytes, at both `kv_rot` values -- and libref, reading the int8 row
+ * itself, must answer within the sink's own bound. Every operand but the cache, and every table,
+ * comes from the same seed on both sides. */
+static void mla_sink_i8_check(const Plugin& pl, bool sel, int64_t heads,
+                              std::vector<int64_t> qlen, std::vector<int64_t> ctx, int64_t window,
+                              int64_t bs, bool rot) {
+    const int64_t L = 512, R = 64, row8 = L + 4 * (L / 128) + 2 * R;   /* 656 bytes */
+    SinkOps ob = sink_ops(sel, heads, qlen, ctx, window, bs);
+    SinkOps o8 = sink_ops(sel, heads, qlen, ctx, window, bs);
+    RadTensor& kvb = ob.host[2];
+    const int64_t krow = kvb.stride[2], rows = kvb.shape[0] * kvb.shape[2];
+    o8.host[2] = T(nullptr, RAD_I8, { kvb.shape[0], 1, bs, row8 });
+    const int64_t k8row = o8.host[2].stride[2];
+    o8.bytes[2].assign((size_t)(rows * k8row) + 256, 0xa5);
+    o8.host[2].data = o8.bytes[2].data() + 128;
+    for (int64_t r = 0; r < rows; ++r) {
+        uint16_t* const src = (uint16_t*)kvb.data + r * krow;
+        uint8_t* const d = (uint8_t*)o8.host[2].data + r * k8row;
+        float* const sc = (float*)(d + L);
+        for (int64_t c = 0; c < R; ++c)          /* the rotary columns are not quantised */
+            std::memcpy(d + L + 4 * (L / 128) + 2 * c, src + L + c, 2);
+        for (int64_t b = 0; b < L / 128; ++b) {
+            float amax = 0;
+            for (int64_t c = 0; c < 128; ++c)
+                amax = std::max(amax, std::fabs(h_bf16(src[b * 128 + c])));
+            const float qs = amax > 0 ? amax / 127.0f : 1.0f;
+            sc[b] = qs;
+            for (int64_t c = 0; c < 128; ++c) {
+                const double x = (double)h_bf16(src[b * 128 + c]) / (double)qs;
+                const int code = (int)std::lrint(std::fmin(127.0, std::fmax(-127.0, x)));
+                d[b * 128 + c] = (uint8_t)(int8_t)code;
+                src[b * 128 + c] = h_to_bf16(qs * (float)code);
+            }
+        }
+    }
+    o8.ps.push_back(PS("kv_dtype", "i8"));
+    if (rot) {
+        o8.ps.push_back(PS("kv_rot", "wht128"));
+        ob.ps.push_back(PS("kv_rot", "wht128"));
+    }
+    const char* const what = sel ? "mla_attn_sel_sink_bf16" : "mla_attn_paged_sink_bf16";
+    std::string label = fmt("%s i8%s H=%lld bs=%lld", sel ? "sel_sink" : "paged_sink",
+                            rot ? " wht128" : "", (long long)heads, (long long)bs);
+    for (size_t s = 0; s < ctx.size(); ++s)
+        label += fmt(" %lld/%lld", (long long)qlen[s], (long long)ctx[s]);
+    const auto* row = find(pl, what);
+    if (!row || !g_plugin) {
+        ok(label.c_str(), false, "kernel missing");
+        return;
+    }
+    std::vector<uint8_t> gb, g8;
+    if (!sink_device(pl, row, ob, 0, gb) || !sink_device(pl, row, o8, 0, g8)) {
+        ok(label.c_str(), false, "device launch failed");
+        return;
+    }
+    ok(fmt("%s == bf16 of the values it means (bytes)", label.c_str()).c_str(), gb == g8);
+    void* ref = nullptr;
+    const RadKernelInfo* oracle = sink_oracle(ref, sel ? "mla_attn_sel_sink" : "mla_attn_paged_sink");
+    if (!oracle) {
+        ok(fmt("%s host oracle", label.c_str()).c_str(), false, "oracle missing");
+        return;
+    }
+    RadArgs a{};
+    a.t = o8.host.data();
+    a.n_t = (int)o8.host.size();
+    a.p = o8.ps.data();
+    a.n_p = (int)o8.ps.size();
+    a.world_size = 1;
+    const int rc = oracle->launch(&a, nullptr);
+    ok(fmt("%s host oracle", label.c_str()).c_str(), rc == RAD_OK);
+    if (rc == RAD_OK) {
+        const RadTensor& t = o8.host[(size_t)o8.out];
+        float max_error = 0;
+        bool matches = true;
+        for (int64_t r = 0; r < t.shape[0]; ++r)
+            for (int64_t h = 0; h < heads; ++h)
+                for (int64_t d = 0; d < L; ++d) {
+                    const long off = r * t.stride[0] + h * t.stride[1] + d;
+                    const float want = h_bf16(((uint16_t*)t.data)[off]),
+                                got = h_bf16(((uint16_t*)(g8.data() + 128))[off]);
+                    max_error = std::max(max_error, std::fabs(got - want));
+                    matches = matches && std::isfinite(got) &&
+                              std::fabs(got - want) <= 0.002f + 0.008f * std::fabs(want);
+                }
+        ok(fmt("%s max error %.6g", label.c_str(), max_error).c_str(), matches);
+    }
+    dlclose(ref);
+}
 /* The byte promises on the card. The rows of each sequence against one-row launches at their
  * positions; at window 0 the paged form against the selection form over the same pages; forms
  * 1..3 (5: 64 heads a workgroup; 6: the fused form) against the rule (form 0). With `stable 1`
@@ -40312,6 +40403,13 @@ static void device_phase(const Plugin& pl) {
         mla_sink_bytes(pl, 32, { 1, 1, 1 }, { 511, 512, 513 }, 512, 16);
         mla_sink_bytes(pl, 32, { 5, 1 }, { 2049, 600 }, 0, 4);
         mla_sink_bytes(pl, 16, { 3 }, { 513 }, 0, 4);
+        /* X-07b: the same launches over the int8 latent row, un-rotated and rotated. */
+        for (const bool rot : { false, true }) {
+            mla_sink_i8_check(pl, false, 64, { 1 }, { 1 }, 512, 4, rot);
+            mla_sink_i8_check(pl, false, 32, { 1, 1, 1 }, { 511, 512, 513 }, 512, 4, rot);
+            mla_sink_i8_check(pl, false, 16, { 8, 4 }, { 520, 2100 }, 512, 16, rot);
+            mla_sink_i8_check(pl, false, 8, { 2, 1 }, { 4097, 600 }, 0, 4, rot);
+        }
         /* WP16 3.4.1, the stable law past the old split caps (16 rows with a window, 32 at
          * window 0): several streams' verify rows equal their single-row decode; against libref. */
         mla_sink_check(pl, false, 64, { 20 }, { 600 }, 512, 4, 0, 1);
@@ -40364,6 +40462,10 @@ static void device_phase(const Plugin& pl) {
         mla_sink_check(pl, true, 32, { 4, 1 }, { 3000, 4100 }, 0, 4, 512, 1, true);
         mla_sink_check(pl, true, 8, { 24, 24 }, { 3000, 2600 }, 0, 4, 512, 1, true);
         mla_sink_bytes(pl, 32, { 6, 6 }, { 3000, 2600 }, 0, 4, 1, true);
+        for (const bool rot : { false, true }) {
+            mla_sink_i8_check(pl, true, 32, { 4, 1 }, { 3000, 4100 }, 0, 4, rot);
+            mla_sink_i8_check(pl, true, 8, { 1, 2 }, { 1, 513 }, 0, 4, rot);
+        }
     }
     if (sel("mla_attn_rows_bf16")) {
         /* A rank's run of rows with all 64 heads (GLM's prefill split by rows), against the matrix

@@ -4146,6 +4146,85 @@ TEST(op_kv_store_int8_latent_row_quantises_a_two_column_block) {
     for (int64_t i = row; i < row * 4; ++i) CHECK_EQ((int)kv.mem[(size_t)i], 0);
 }
 
+TEST(op_mla_sink_int8_latent_row_is_the_row_the_store_wrote) {
+    /* Design note X-07b: the two sinks read the row X-07a's stores write. At `kv_dtype i8` the
+     * cache operand is that byte row (L + 4 * (L / 128) + 2 R), so their description has to publish
+     * it -- at the served geometry (656 at latent 512, rope 64) and at one a test can run. */
+    for (const char* op : { "mla_attn_paged_sink", "mla_attn_sel_sink" }) {
+        const RadKernelInfo* k = kern(op);
+        REQUIRE(k != nullptr && k->opd_shape != nullptr);
+        const int64_t geoms[][2] = { { 72, 16 }, { 288, 64 } };   /* head_dim, rope_dim */
+        for (const int64_t(&g)[2] : geoms) {
+            const int64_t L = 2 * g[0] - g[1], R = g[1];
+            A p;
+            p.i("M", 1).i("heads", 1).i("latent_dim", L).i("rope_dim", R).i("block_size", 4)
+             .i("blocks", 1).i("window", 0).s("dtype", "bf16").s("kv_dtype", "i8");
+            const RadArgs* pr = p.get();
+            RadOpdDesc d{};
+            REQUIRE_EQ(k->opd_shape(pr->p, pr->n_p, 2, &d), RAD_OK);   /* the cache */
+            CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(d.shape[3], L + 4 * (L / 128) + 2 * R);
+            /* Without `kv_dtype` the row is the one it always was. */
+            A b;
+            b.i("M", 1).i("heads", 1).i("latent_dim", L).i("rope_dim", R).i("block_size", 4)
+             .i("blocks", 1).i("window", 0).s("dtype", "bf16");
+            const RadArgs* pb = b.get();
+            RadOpdDesc e{};
+            REQUIRE_EQ(k->opd_shape(pb->p, pb->n_p, 2, &e), RAD_OK);
+            CHECK_EQ(e.dtype, (uint32_t)RAD_BF16);
+            CHECK_EQ(e.shape[3], L + R);
+        }
+    }
+}
+
+TEST(op_mla_sink_reads_the_int8_row_and_undoes_its_rotation) {
+    /* X-07b, on paper. At a 128-wide latent (one block) and a single visible key: the row's codes
+     * are 127 in column 0 and 0 elsewhere, its stored scale 0.5, so the reader's column 0 is
+     * 0.5 * 127 = 63.5 and every other column 0. The query and its rotary are 0, so every score is
+     * 0 and so is the sink: one visible key gives the weight 1 and the denominator 2.
+     *
+     * `kv_rot none` is then that column alone: 63.5 / 2 = 31.75, and 0 in columns 1..511.
+     *
+     * `kv_rot wht128` un-rotates the block by the normalised Hadamard, whose first row and column
+     * are 1 / sqrt(128) everywhere, so the column the rows carry lands in every output column:
+     * 63.5 / (sqrt(128) * 2) = 2.80619. The selection form reads the same rows through its own
+     * table, and must answer the same. */
+    const int64_t L = 128, R = 16, row = L + 4 * (L / 128) + 2 * R;   /* 164 bytes */
+    for (const bool rot : { false, true })
+        for (const bool sel : { false, true }) {
+            T q(RAD_BF16, { 1, 1, L }), qr(RAD_BF16, { 1, 1, R });
+            q.f(std::vector<float>((size_t)L, 0.0f));
+            qr.f(std::vector<float>((size_t)R, 0.0f));
+            std::vector<uint8_t> bytes((size_t)row, 0);
+            bytes[0] = 127;                                    /* the only non-zero code */
+            const float qscale = 0.5f;
+            std::memcpy(&bytes[(size_t)L], &qscale, 4);        /* the block's stored scale */
+            T kv(RAD_I8, { 1, 1, 4, row });
+            kv.raw(bytes);
+            T bt(RAD_I32, { 1, 1 });
+            bt.n({ 0 });
+            T su(RAD_I32, { 1 }); su.n({ 1 });
+            T cu(RAD_I32, { 2 }); cu.n({ 0, 1 });
+            T len(RAD_I32, { 1 }); len.n({ 1 });
+            T sk(RAD_F32, { 1 }); sk.f({ 0.0f });
+            T o(RAD_BF16, { 1, 1, L });
+            A a;
+            a.t(q).t(qr).t(kv).t(bt);
+            if (sel) a.t(len).t(sk).t(o);
+            else a.t(su).t(cu).t(sk).t(o);
+            a.i("M", 1).i("heads", 1).i("latent_dim", L).i("rope_dim", R).i("block_size", 4)
+             .i("blocks", 1).i("window", 0).d("scale", 1.0).s("dtype", "bf16")
+             .s("kv_dtype", "i8").s("kv_rot", rot ? "wht128" : "none");
+            CHECK_OK(run(sel ? "mla_attn_sel_sink" : "mla_attn_paged_sink", a));
+            if (!rot) {
+                CHECK_NEAR(o.at(0), 31.75f, 1e-4);
+                for (int64_t c = 1; c < L; ++c) CHECK_EQ(o.at(c), 0.0f);
+            } else {
+                for (int64_t c = 0; c < L; ++c) CHECK_NEAR(o.at(c), 2.80619f, 2e-2);
+            }
+        }
+}
+
 /* The engine hands k and v a column slice, not a dense plane. Without de-interleaving, the KV
  * halves are declared over the fused qkv buffer, [tokens, kv_heads * head_dim] with the whole
  * projection's row stride. Deriving the stride from the shape puts every token after the first
