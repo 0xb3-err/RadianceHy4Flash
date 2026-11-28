@@ -14,6 +14,15 @@ static inline bool pow2(int64_t v) { return v > 0 && (v & (v - 1)) == 0; }
  * plausible but be wrong. */
 enum { AVX_HAD_MAX = 4096 };
 
+/* The int8 latent row's rotation (design note X-07): its stored scale carries the transform's
+ * 1 / sqrt(128), so a reader's `scale * code` is the rotated column and the un-rotation scales the
+ * transform's result by this. avx_attn.cpp's row_i8_put writes it, avx_hy4.cpp's sinks read it. */
+constexpr float kRowRotScale = 0.08838834764831845f;   /* 1 / sqrt(128) */
+
+/* The row's bytes, [L int8 codes][L / 128 f32 scales][R rope columns as bf16] at L = 2 * head_dim -
+ * R: avx_attn.cpp's row_i8_put writes it and avx_hy4.cpp's sinks read it. */
+inline int64_t row_i8_bytes(int64_t L, int64_t R) { return L + 4 * (L / 128) + 2 * R; }
+
 /* ================================================================== the butterfly
  * One stride `h` of the transform over a g-element block; strides run ascending from 1. */
 #if AVX_LEVEL >= 1
