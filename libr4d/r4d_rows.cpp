@@ -2252,7 +2252,10 @@ static const RadParamSpec pMlaAttnPagedSink[] = { P_INT("M"),          P_INT("he
                                                   P_F64("scale"),      P_STR("dtype"),
                                                   P_INTO("stable"),    P_F64O("rope_theta"),
                                                   P_F64O("rope_scale"), P_STRO("rope_mode"),
-                                                  P_STRO("rope_sections") };
+                                                  P_STRO("rope_sections"),
+                                                  P_STRO("kv_dtype"),    /* X-07: bf16 rows, or
+                                                                        * the int8 latent row */
+                                                  P_STRO("kv_rot") };   /* none | wht128 */
 static const RadOperandSpec oMlaAttnPagedSink[] = { { "q", RAD_OPD_IN, 0 },
                                                     { "q_rope", RAD_OPD_IN, 0 },
                                                     { "kv", RAD_OPD_IN, 0 },
@@ -2268,7 +2271,9 @@ static const RadParamSpec pMlaAttnSelSink[] = { P_INT("M"),          P_INT("head
                                                 P_F64("scale"),      P_STR("dtype"),
                                                 P_INTO("stable"),    P_F64O("rope_theta"),
                                                 P_F64O("rope_scale"), P_STRO("rope_mode"),
-                                                P_STRO("rope_sections") };
+                                                P_STRO("rope_sections"),
+                                                P_STRO("kv_dtype"),     /* as the paged sink's */
+                                                P_STRO("kv_rot") };
 static const RadOperandSpec oMlaAttnSelSink[] = { { "q", RAD_OPD_IN, 0 },
                                                   { "q_rope", RAD_OPD_IN, 0 },
                                                   { "kv", RAD_OPD_IN, 0 },
