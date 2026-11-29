@@ -727,10 +727,17 @@ static std::string dfly_layers_str(const Dfly& d) {
 /* The KV groups, each declared right before the first op that claims its block size (the first
  * op after a group that carries `block_size` binds it, rad_builder.cpp find_kv_consumer). */
 static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t window,
-                                int64_t row) {
+                                int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0) {
     RadKVGroupDecl d{};
     d.kind = sliding ? RAD_KV_WINDOW : RAD_KV_FULL;
     d.dtype = RAD_BF16;
+    /* X-07 (D8): the int8 latent row, [L codes | L/128 f32 scales | R bf16], declared as a RAD_I8
+     * group at the honest head_dim with its own row, so the pool, the host tier, the checkpoint
+     * slot and the loan size from rad_kv_layer_bytes. The sliding group stays bf16 (X-07c). */
+    if (i8 && !sliding) {
+        d.dtype = RAD_I8;
+        d.row_elems = L + 4 * (L / 128) + 2 * R;
+    }
     d.window = sliding ? window : 0;
     d.n_head_kv = 1;
     d.head_dim = row / 2;
@@ -856,7 +863,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     rad_kvgroup& kv = lay.sliding ? m.kv_sliding : m.kv_sparse;
     const bool first_kv = !kv;
     const AttnGeom& a = s.local(lay.sliding);
-    if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope);
+    if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope, s.kv_i8,
+                               s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
@@ -1025,8 +1033,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
-    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16)
-        return refuse("the latent and indexer caches are bf16; run with --kv-cache-dtype bf16");
+    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
+        return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
     const bool sizing = ctx->shape_probe != 0;
     /* A calibration run records into host squares and files from its declare's sites; a sizing
      * declare of it would pin those again. Its levels are dropped (the engine notes it and lends
@@ -1041,6 +1049,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom& g = m.g;
     if (!sizing) RAD_ARCH_TRY(map_cli_to_env(ctx));   /* before the first block reads RADIANCE_CALIB_* */
     RAD_ARCH_TRY(read_shape(s, meta));
+    s.kv_i8 = ctx->kv_dtype == RAD_I8;   /* X-07: the sparse latent group's row form */
     RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
     s.calib_lo = ctx->calib_layer_lo;
     s.calib_hi = ctx->calib_layer_hi;

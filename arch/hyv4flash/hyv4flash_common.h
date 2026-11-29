@@ -69,6 +69,9 @@ struct Shape {
      * components). */
     std::string mrope_sparse, mrope_sliding;
     bool mrope = false;
+    /* X-07 (build 5, --kv-cache-dtype i8): the sparse latent cache holds the rotated int8 row
+     * (r4d_row_i8.h, 656 B at L 512 / R 64); the sliding, indexer, tail and Engram groups stay bf16. */
+    bool kv_i8 = false;
 
     /* This rank's share (PLAN §1.5, set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
