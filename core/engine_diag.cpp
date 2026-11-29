@@ -7,9 +7,12 @@
 #include "engine_priv.h"
 #include "device/device.h"
 #include "device/kfd_evict.h"
+#include "device/pin_gate.h"
 #include "mm/media.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace rad {
 
@@ -176,6 +179,40 @@ void Engine::print_startup_report(int status) {
     if (status < 0)
         RAD_ERR("startup stopped: %s (the reason is said above the startup report)",
                 rad_strerror(status));
+}
+
+int Engine::pin_swap_guard_and_gate() {
+    const int64_t unlocked =
+        std::max<int64_t>(0, pin_lock_tally().unlocked.load(std::memory_order_relaxed));
+    const int64_t locked =
+        std::max<int64_t>(0, pin_lock_tally().locked.load(std::memory_order_relaxed));
+    if (!pin_swap_checked_ && unlocked > 0) {
+        pin_swap_checked_ = true;
+        const SwapGuardOutcome o = engage_swap_guard(unlocked);
+        /* Saying nothing was an outcome too (cgroup v1, no file, not writable), and the gate's
+         * refusal below still names the state; this line only explains what the guard did. */
+        if (o.swap_blocked)
+            RAD_INFO("%s", o.message.c_str());
+        else
+            RAD_WARN("%s", o.message.c_str());
+    }
+    const char* const env = std::getenv(kPinSwapGateOverrideEnv);
+    const bool override_set = env && std::strcmp(env, "1") == 0;
+    const bool swap_active = process_can_swap(process_swap_max(), host_swap_total_bytes());
+    const PinSwapGateDecision d =
+        pin_swap_gate(locked + unlocked, unlocked, swap_active, override_set,
+                      pin_swap_memlock_soft());
+    if (!d.allow) {
+        RAD_ERR("%s", d.message.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Allowed with unlocked memory: the report's W line already says the state below the 1 GiB
+     * threshold; say the gate's reason only when it is not that warning (override or guard). */
+    if (unlocked > 0 && !swap_active)
+        RAD_INFO("%s", d.message.c_str());
+    else if (unlocked > 0 && swap_active && override_set)
+        RAD_WARN("%s", d.message.c_str());
+    return RAD_OK;
 }
 
 std::string Engine::diagnostics_json() const {

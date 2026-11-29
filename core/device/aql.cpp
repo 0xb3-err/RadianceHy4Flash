@@ -72,6 +72,7 @@
 #include "aql.h"
 #include "directio.h"
 #include "kfd_evict.h"
+#include "pin_gate.h"
 #include "rad_format.h"
 #include "../rad_internal.h"
 
@@ -859,8 +860,14 @@ void dump_queues(const char* where) {
     static std::map<uint32_t, int64_t> last_evicted;
     std::vector<std::pair<int, uint32_t>> cards;
     for (size_t i = 0; i < G().dev.size(); ++i) cards.emplace_back((int)i, G().dev[i].kfd_id);
+    int64_t grew = 0;
     RAD_ERR("  %s", evict_line("/sys/class/kfd/kfd/proc", "/proc/self/status", (long)::getpid(),
-                               cards, &last_evicted).c_str());
+                               cards, &last_evicted, &grew).c_str());
+    /* #272 follow-up: growth in evicted_ms with pinned memory still unlocked is the memlock cap
+     * showing up as a stall. Say it in the gate's own words whenever both hold. */
+    const int64_t unlocked = pin_lock_tally().unlocked.load(std::memory_order_relaxed);
+    if (pin_swap_dump_wanted(grew, unlocked))
+        RAD_ERR("  %s", pin_swap_dump_line(unlocked, pin_swap_memlock_soft()).c_str());
     if (g_dump_lanes) g_dump_lanes();
 }
 

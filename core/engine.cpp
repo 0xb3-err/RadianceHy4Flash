@@ -3293,7 +3293,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         print_startup_report(RAD_OK);
         startup_watch_.reset();
     }
-    int s = cfg_.diagnose_mode() ? run_diagnose()
+    int s = pin_swap_guard_and_gate();
+    if (s == RAD_OK)
+        s = cfg_.diagnose_mode() ? run_diagnose()
           : cfg_.kld()           ? run_kld()
           : cfg_.calib()         ? run_calib()
                                  : run_server();
@@ -4669,6 +4671,7 @@ int Engine::run_server() {
         return RAD_E_INVAL;
     }
     if (!cfg_.report_once) print_startup_report(RAD_OK);
+    if (const int gate = pin_swap_guard_and_gate(); gate < 0) return gate;
     const char* const keyed = o.api_key.empty() ? "" : "; a bearer key is required";
     if (embedding_)
         RAD_INFO("model %s serves  (/v1/embeddings; completions and chat are 501%s)",
