@@ -666,6 +666,15 @@ int64_t Scheduler::reset_prefix_cache() {
     return dropped;
 }
 
+bool Scheduler::admitting_locked() const {
+    if (!waiting_.empty()) return true;
+    for (int32_t slot : running_) {
+        const SchedReq& rs = *reqs_[(size_t)slot];
+        if (rs.req && rs.req->n_computed < (int64_t)rs.req->prompt.size()) return true;
+    }
+    return false;
+}
+
 int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pc_ || !cfg_.prefix_cache) return 0;

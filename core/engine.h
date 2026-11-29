@@ -26,6 +26,7 @@
 #include "build/startup.h"
 #include "diag/diag.h"
 #include "mem/hostarena.h"
+#include "mem/kvcompact.h"
 #include "mem/pcstore.h"
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
@@ -910,6 +911,15 @@ private:
     void loan_tick(bool idle);
     bool     lending_ = false;
     uint64_t loan_last_ns_ = 0;
+    /* KV loan compaction (M-15b): the policy and a pass's life are mem/kvcompact.h's; the engine
+     * gives it the device. compact_tick runs from loan_tick under the scheduler's lock: it
+     * configures the compactor on first use (RADIANCE_KV_COMPACT_MIB / _BLOCKS) and ticks it. The
+     * hooks copy on every rank's compute stream (runtime/kvmove.h) and record an event per rank,
+     * so every step that reads a moved block runs after its copy. */
+    void compact_tick();
+    KvCompactor          compactor_;
+    bool                 compactor_init_ = false;
+    std::vector<RadEvent> compact_ev_;    /* per rank, made on that rank's device */
     /* The activation arena's loan (Engine::arena_step). `arena_rows_[k]` is the largest step Ctx
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a

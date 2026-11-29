@@ -321,6 +321,32 @@ TEST(the_step_record_exists_only_with_diagnose) {
     }
 }
 
+/* admitting_locked (M-15b): true from a request's arrival until its whole prompt is placed, false
+ * while it only decodes, so the KV loan's compaction runs between bursts of admission and never
+ * through one. */
+TEST(admission_is_busy_until_every_prompt_is_placed) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512);
+    CHECK_OK(f.start());
+    auto busy = [&] { return f.sch.locked([&] { return f.sch.admitting_locked(); }); };
+    CHECK(!busy());                                  /* nothing queued */
+    f.submit(2000, 8);                               /* four chunks of 512 at least */
+    CHECK(busy());                                   /* waiting for admission */
+    int steps = 0, busy_steps = 0;
+    bool went_quiet = false, busy_again = false;
+    for (; steps < 24; ++steps) {
+        if (f.sch.step() == nullptr) break;
+        f.commit_plain();
+        f.sch.step_finished();
+        if (busy()) { ++busy_steps; if (went_quiet) busy_again = true; }
+        else went_quiet = true;
+    }
+    CHECK(busy_steps >= 3);                          /* the prompt took several chunks */
+    CHECK(went_quiet);                               /* and decoding is not admission */
+    CHECK(!busy_again);
+    CHECK(!busy());
+}
+
 /* ================================================================== geometry + chunking */
 TEST(chunk_geometry_is_computed_not_configured) {
     Fixture f;
