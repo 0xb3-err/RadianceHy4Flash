@@ -26,6 +26,8 @@
 
 using namespace avx;
 
+#include "avx_had.h"   /* fwht and kRowRotScale: a rotated cache's un-rotation (X-07) */
+
 /* A dynamic schedule for the attention rows: a causal prefill's late rows cost far more than its
  * early ones, so contiguous blocks would leave one thread with most of the work. A unit's
  * arithmetic does not depend on the thread that runs it. */
@@ -344,7 +346,31 @@ struct MlaSink {
     const RadTensor *q, *qr, *kv, *bt, *o;
     int64_t L, R, bs;
     float scale;
+    bool i8, rot;   /* the int8 latent row, and a cache whose latent columns are the rotated ones */
 };
+
+/* An int8 row's columns (X-07b) as f32: the codes dequantised by their block scale, and the rotary
+ * columns, which stay bf16 in the row (avx_attn.cpp's row_i8_put). */
+inline void row_i8_read(const RadTensor& kv, int64_t b, int64_t L, int64_t R, float* lat,
+                        float* rot) {
+    const uint8_t* const d = (const uint8_t*)kv.data + b;
+    const float* const sc = (const float*)(d + L);
+    for (int64_t i = 0; i < L; ++i) lat[i] = sc[i >> 7] * (float)((const int8_t*)d)[i];
+    const uint8_t* const rp = d + L + 4 * (L / 128);
+    for (int64_t i = 0; i < R; ++i) rot[i] = rad_bf16_to_f32(*(const uint16_t*)(rp + 2 * i));
+}
+
+/* The un-rotation of a rotated cache's block, as the kernel's out site takes it: the same
+ * unnormalised Walsh-Hadamard the store rotated with, and the store's 1/sqrt(128) (kRowRotScale,
+ * avx_attn.cpp). */
+inline void sink_unrot(float* value, int64_t L) {
+    for (int64_t b = 0; b < L / 128; ++b) {
+        fwht(value + b * 128, 128);
+        const vf ks = vf_set1(kRowRotScale);
+        for (int64_t i = 0; i < 128; i += VF_N) vf_storeu(value + b * 128 + i,
+                                                        vf_mul(vf_loadu(value + b * 128 + i), ks));
+    }
+}
 
 /* One (query row r, head): keys [lo, hi) read through row `bt_row` of the page table; the sink
  * joins the softmax once, the value is the latent. No mapped key in range: zero. */
@@ -363,8 +389,16 @@ void mla_sink_one(const MlaSink& c, int64_t r, int64_t head, int64_t bt_row, int
         const int64_t page = ld_int_dt(bt.dtype, bt.data, bt_row * bt.stride[0] + (t / bs) * bt.stride[1]);
         if (page < 0 || page >= kv.shape[0]) continue;
         const int64_t b = page * kv.stride[0] + (t % bs) * kv.stride[2];
-        const float* key = in_row(&kv, b, L, kb);
-        const float* rot = in_row(&kv, b + L * kv.stride[3], R, rb);
+        const float* key;
+        const float* rot;
+        if (c.i8) {
+            row_i8_read(kv, b, L, R, kb, rb);
+            key = kb;
+            rot = rb;
+        } else {
+            key = in_row(&kv, b, L, kb);
+            rot = in_row(&kv, b + L * kv.stride[3], R, rb);
+        }
         const float s = (dotf(q, key, L) + dotf(qr, rot, R)) * c.scale;
         float w;
         if (s > mx) {
@@ -390,6 +424,9 @@ void mla_sink_one(const MlaSink& c, int64_t r, int64_t head, int64_t bt_row, int
     if (!any) {
         for (int64_t i = 0; i < L; ++i) value[i] = 0;
     } else {
+        /* kv_rot wht128: the sum is a sum of rotated rows, so the block's rotation is undone
+         * before the inverse scales it -- the kernel's out sites' order. */
+        if (c.rot) sink_unrot(value, L);
         den += std::exp(sink - mx);
         const vf dv = vf_set1(den);
         int64_t i = 0;
@@ -483,13 +520,23 @@ AVX_KERNEL(mla_attn_paged_sink) {
                   R = p_int(a, "rope_dim", 0), bs = p_int(a, "block_size", 0),
                   window = p_int(a, "window", 0);
     const float scale = p_f32(a, "scale", 0);
+    /* X-07: `kv_dtype i8` is the int8 latent row (bytes, `row_i8_bytes`), `kv_rot wht128` a cache
+     * whose latent columns are the rotated ones; every pair of them is read. */
+    const char* const kdt = p_str(a, "kv_dtype", nullptr);
+    const bool i8 = kdt && !std::strcmp(kdt, "i8");
+    const char* const krt = p_str(a, "kv_rot", nullptr);
+    const bool rot = krt && !std::strcmp(krt, "wht128");
+    if ((kdt && !i8 && std::strcmp(kdt, "bf16")) || (krt && !rot && std::strcmp(krt, "none")))
+        return RAD_E_UNSUPPORTED;
+    if (i8 && (L % 128 || kv.dtype != RAD_I8)) return RAD_E_SHAPE;
+    const int64_t kvw = i8 ? row_i8_bytes(L, R) : L + R;
     heads_view(q, H, L);
     heads_view(qr, H, R);
     heads_view(o, H, L);
     if (H < 1 || L < 1 || R < 1 || bs < 1 || window < 0 || !std::isfinite(scale) || scale <= 0 ||
         q.rank != 3 || q.shape[0] < 1 || q.shape[1] != H || q.shape[2] != L || qr.rank != 3 ||
         qr.shape[0] != q.shape[0] || qr.shape[1] != H || qr.shape[2] != R || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < L + R || bt.rank != 2 ||
+        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < kvw || bt.rank != 2 ||
         su.rank != 1 || cu.rank != 1 || numel(&cu) != numel(&su) + 1 || o.rank != 3 ||
         o.shape[0] != q.shape[0] || o.shape[1] != H || o.shape[2] != L || !sinks_ok(sinks, H))
         return RAD_E_SHAPE;
@@ -500,7 +547,7 @@ AVX_KERNEL(mla_attn_paged_sink) {
     const int rst = sink_rope(a, 8, qr, rows, H, R, &qrbuf, &qrf);
     if (rst != RAD_OK) return rst;
     qr = qrf;
-    const MlaSink c{ &q, &qr, &kv, &bt, &o, L, R, bs, scale };
+    const MlaSink c{ &q, &qr, &kv, &bt, &o, L, R, bs, scale, i8, rot };
     const int64_t ctx_max = bt.shape[1] * bs;
     HY4_PAR_DYN(rows * H * (L + R) * std::min<int64_t>(ctx_max, 4096))
     for (int64_t job = 0; job < rows * H; ++job) {
@@ -527,10 +574,18 @@ AVX_KERNEL(mla_attn_sel_sink) {
     heads_view(q, H, L);
     heads_view(qr, H, R);
     heads_view(o, H, L);
+    const char* const kdt = p_str(a, "kv_dtype", nullptr);
+    const bool i8 = kdt && !std::strcmp(kdt, "i8");
+    const char* const krt = p_str(a, "kv_rot", nullptr);
+    const bool rot = krt && !std::strcmp(krt, "wht128");
+    if ((kdt && !i8 && std::strcmp(kdt, "bf16")) || (krt && !rot && std::strcmp(krt, "none")))
+        return RAD_E_UNSUPPORTED;
+    if (i8 && (L % 128 || kv.dtype != RAD_I8)) return RAD_E_SHAPE;
+    const int64_t kvw = i8 ? row_i8_bytes(L, R) : L + R;
     if (H < 1 || L < 1 || R < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0 || q.rank != 3 ||
         q.shape[0] < 1 || q.shape[1] != H || q.shape[2] != L || qr.rank != 3 ||
         qr.shape[0] != q.shape[0] || qr.shape[1] != H || qr.shape[2] != R || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < L + R || bt.rank != 2 ||
+        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < kvw || bt.rank != 2 ||
         bt.shape[0] < q.shape[0] || len.rank != 1 || len.shape[0] < q.shape[0] || o.rank != 3 ||
         o.shape[0] != q.shape[0] || o.shape[1] != H || o.shape[2] != L || !sinks_ok(sinks, H))
         return RAD_E_SHAPE;
@@ -540,7 +595,7 @@ AVX_KERNEL(mla_attn_sel_sink) {
     const int rst = sink_rope(a, 7, qr, rows, H, R, &qrbuf, &qrf);
     if (rst != RAD_OK) return rst;
     qr = qrf;
-    const MlaSink c{ &q, &qr, &kv, &bt, &o, L, R, bs, scale };
+    const MlaSink c{ &q, &qr, &kv, &bt, &o, L, R, bs, scale, i8, rot };
     const int64_t ctx_max = bt.shape[1] * bs;
     HY4_PAR_DYN(rows * H * (L + R) * std::min<int64_t>(ctx_max, 4096))
     for (int64_t job = 0; job < rows * H; ++job) {

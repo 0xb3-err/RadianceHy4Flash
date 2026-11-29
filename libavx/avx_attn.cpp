@@ -117,18 +117,14 @@ static inline bool kv_i8_shape(const RadTensor* kv, int64_t head_dim) {
 }
 
 /* The int8 latent row (design note X-07), as libref's row_i8_put and libr4d's r4d_row_i8.h write
- * it: [L int8 codes][L/128 f32 scales][R rope columns as bf16] = L + 4 * (L / 128) + 2 * R bytes.
- * `x` holds the row's L + R columns (the store's K columns, then its V). A block of 128 latent
+ * it: avx_had.h's row_i8_bytes is its length. `x` holds the row's L + R columns (the store's K
+ * columns, then its V). A block of 128 latent
  * columns is rotated by the unnormalised Walsh-Hadamard transform; its quantiser scale is
  * `amax / 127` and the codes are the rotated block over it, rounded to nearest even and clamped to
  * +-127. The scale the row stores also carries the rotation's 1 / sqrt(128), so a reader's
  * `scale * code` is the rotated column (design note X-07 § 2: two scales, one to quantise and one
  * to store). A block whose absmax is zero or not finite stores codes 0 and scale 1. The rope
  * columns are copied as the bf16 they arrive as. */
-constexpr float kRowRotScale = 0.08838834764831845f;   /* 1 / sqrt(128) */
-static inline int64_t row_i8_bytes(int64_t L, int64_t R) {
-    return L + 4 * (L / 128) + 2 * R;
-}
 static inline void row_i8_put(void* cache, int64_t row, int64_t L, int64_t R, const float* x) {
     uint8_t* const d = (uint8_t*)cache + row;
     float* const scales = (float*)(d + L);

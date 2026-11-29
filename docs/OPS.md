@@ -3897,8 +3897,8 @@ refuses the graph rather than resolving a similar op.
 | `mla_project_kv` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `mode` `dtype` | `a`, `b`w → `y` |
 | `mla_expand_gate` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `dtype` | `x`, `w`w, `g` → `y` |
 | `mla_expand_gate_had_quant_i8g` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `group` `dtype` | `x`, `w`w, `g` → `q`, `scale`, `out_bf16`? |
-| `mla_attn_paged_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `window` `scale`:f64 `dtype` `stable`/opt `row0`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt | `q`, `q_rope`, `kv`, `block_table`, `seqused`, `cu_seqlens`, `sinks`w → `out`, `rope_pos`/opt |
-| `mla_attn_sel_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `blocks` `block_size` `scale`:f64 `dtype` `stable`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt | `q`, `q_rope`, `kv`, `bt`, `length`, `sinks`w → `out`, `rope_pos`/opt |
+| `mla_attn_paged_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `window` `scale`:f64 `dtype` `stable`/opt `row0`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt `kv_dtype`/opt `kv_rot`/opt | `q`, `q_rope`, `kv`, `block_table`, `seqused`, `cu_seqlens`, `sinks`w → `out`, `rope_pos`/opt |
+| `mla_attn_sel_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `blocks` `block_size` `scale`:f64 `dtype` `stable`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt `kv_dtype`/opt `kv_rot`/opt | `q`, `q_rope`, `kv`, `bt`, `length`, `sinks`w → `out`, `rope_pos`/opt |
 | `mla_row_norm_rope_store` | `M`(range) `latent` `rope_dim` `eps`:f64 `theta`:f64 `scale`:f64/opt `mode`/opt `sections`/opt `block_size` `dtype` | `row`:inout, `w`w, `positions`, `slot_mapping`, `kv_cache`:inout |
 | `mla_kv_split` | `M`(range) `heads` `k_dim` `v_dim` `rope_dim` `dtype` | `kvb`, `k_rope` → `k`, `v` |
 | `attn_kv_sink` | `M`(range) `N` `heads` `head_dim` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_q`, `cu_k`, `sinks`w → `out` |
@@ -4088,6 +4088,22 @@ maximum is taken (libref shifts by the maximum of the scores and the sink).
   rope-then-sink (a decode row, a verify's rows, the paged and the selected form, at a scale off 1)
   and holds the launch's stable promise folded too: a verify's rows equal their single-row decode,
   and the forms agree byte for byte.
+- **`kv_dtype` / `kv_rot`** (both ops, optional, default `bf16` / `none`) read the int8 latent row
+  the stores of design note X-07 write: `kv_dtype i8` makes the cache operand that byte row -- `L`
+  int8 codes, `L / 128` f32 block scales, the `rope_dim` rotary columns as bf16,
+  `L + 4 (L / 128) + 2 R` bytes, which needs `latent_dim` a multiple of 128 and 16-byte aligned rows
+  (`RAD_E_STRIDE` otherwise) -- and every latent column is read as `scale * code`; `kv_rot wht128`
+  says those columns are the rotated ones (the store folded a 128-wide Walsh-Hadamard into them,
+  its scale carrying `1 / sqrt(128)`), so the output vector's blocks are un-rotated by the same
+  transform before the denominator divides them. The scores read the stored columns as they are:
+  the query's latent is rotated into the same frame by `mla_project_kv`. A name that is neither is
+  `RAD_E_UNSUPPORTED`, `kv_dtype i8` over a bf16 operand is `RAD_E_DTYPE`, and a row too short for
+  its scales and rotary pieces (or a latent the block does not divide) is `RAD_E_SHAPE`. Only
+  libr4d's wide form reads it; the other forms (libref, libavx) read the same row and un-rotate
+  with the transform in double. `tests/r4d_emu/test_mla_sink.cpp` holds both sinks to the bf16 row
+  of exactly the values the reader means, byte for byte, through every launch form and at both
+  `kv_rot` values, and against an f64 un-rotation of the same accumulator; `r4d_selftest` runs the
+  pair on the card against libref.
 - **`attn_kv_sink`** is dense attention over separate keys and values (the non-absorbed prefill).
   `cu_q`, `cu_k` hold absolute offsets into `q` and into `k` / `v`; sequence `s` has `m_s` query
   rows and `n_s >= m_s` key rows (otherwise `RAD_E_SHAPE`), query `i` sits at key index

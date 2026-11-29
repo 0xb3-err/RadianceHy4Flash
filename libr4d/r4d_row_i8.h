@@ -96,6 +96,25 @@ __device__ __forceinline__ float dequant(int8_t code, float scale) {
     return scale * (float)code;
 }
 
+/* Sixteen of a row's codes -- one 16-byte piece of the uint4 loads a reader makes, columns 16 * p to
+ * 16 * p + 15 -- and the scale of their block, as the sixteen bf16 columns the reader stashes:
+ * `f32_to_bf16(dequant(code, scale))` each, the expression libref's decode and the tests' host
+ * mirror use. `lo` is columns 0-7 of the piece, `hi` columns 8-15. */
+__device__ __forceinline__ void decode16(uint4 q, float scale, uint4& lo, uint4& hi) {
+    const uint32_t w[4] = { q.x, q.y, q.z, q.w };
+    uint32_t p[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t b = w[i] >> (16 * j);
+            p[2 * i + j] = bf16x2_rne(dequant((int8_t)(uint8_t)b, scale),
+                                      dequant((int8_t)(uint8_t)(b >> 8), scale));
+        }
+    lo = make_uint4(p[0], p[1], p[2], p[3]);
+    hi = make_uint4(p[4], p[5], p[6], p[7]);
+}
+
 }  // namespace r4d_row_i8
 
 #endif  // R4D_ROW_I8_H

@@ -25,6 +25,7 @@
 #include "format/encoding.h"
 #endif
 
+#include <cstring>
 #include <deque>
 
 #include "../tests/hy4_dfly_cases.h"   /* dfly_sel: the golden cases, random geometries */
@@ -5346,6 +5347,78 @@ static void hy4_cases(std::vector<Hand>& hs) {
          .pi("block_size", bs).pi("stable", 1).pf("scale", 0.2).ps("dtype", "f32")
          .pf("rope_theta", 10000.0).pf("rope_scale", 1.0).ps("rope_mode", "imrope_gptj")
          .ps("rope_sections", "2 1 1");
+        hs.push_back(std::move(h));
+    }
+    /* ---- X-07b: the int8 latent row both readers take, and the rotation they undo ----------- *
+     * At the served geometry (a 512-wide latent, four block scales, 64 rotary columns, 656 bytes a
+     * row), the columns dequantised as `scale * code` and, with `kv_rot wht128`, the out vector's
+     * four blocks un-rotated by 1 / sqrt(128). Neither library writes this row here -- a store
+     * does -- so the bytes are laid out by hand. */
+    for (const char* mode : { "wht128", "none" }) {
+        const int64_t H = 2, L = 512, R = 64, bs = 8, PG = 3, blocks = 2, M = 2;
+        const int64_t ROW = L + 4 * (L / 128) + 2 * R;           /* 656 */
+        std::vector<uint8_t> row((size_t)PG * bs * ROW);
+        for (int64_t p = 0; p < PG * bs; ++p) {
+            uint8_t* const d = &row[(size_t)p * ROW];
+            for (int64_t c = 0; c < L; ++c)
+                d[c] = (uint8_t)(int8_t)((int)((c * 37 + p * 11) % 255) - 127);
+            for (int64_t b = 0; b < L / 128; ++b) {
+                /* 1e-3, 0.25, 3 and 1e-6: a block a whole scale below and above its neighbours */
+                const float sc = b == 0 ? 1e-3f : (b == 1 ? 0.25f : (b == 2 ? 3.0f : 1e-6f));
+                std::memcpy(d + L + 4 * b, &sc, 4);
+            }
+            for (int64_t c = 0; c < R; ++c) {
+                const uint16_t hb = rad_f32_to_bf16(0.25f * (float)(1 + (p + c) % 9));
+                std::memcpy(d + L + 4 * (L / 128) + 2 * c, &hb, 2);
+            }
+        }
+        Hand h(mode[0] == 'w' ? "int8 latent rows, kv_rot wht128, the served row" 
+                              : "int8 latent rows, kv_rot none, the served row",
+               "mla_attn_paged_sink", 1e-5);
+        h.dense(RAD_F32, { M, H, L }, hfill(511))
+         .dense(RAD_F32, { M, H, R }, hfill(512))
+         .raw(RAD_I8, { PG, 1, bs, ROW }, row.data())
+         .dense(RAD_I32, { 1, blocks }, [](int64_t i) { return (float)((i * 2 + 1) % PG); })
+         .idx({ 37 })
+         .idx({ 0, M })
+         .dense(RAD_F32, { H }, [](int64_t i) { return 0.5f - 2.0f * (float)i; })
+         .dense(RAD_F32, { M, H, L }, sent, true)
+         .pi("M", M).pi("heads", H).pi("latent_dim", L).pi("rope_dim", R).pi("block_size", bs)
+         .pi("window", 0).pf("scale", 0.08838834764831845).ps("dtype", "f32").ps("kv_dtype", "i8")
+         .ps("kv_rot", mode);
+        hs.push_back(std::move(h));
+    }
+    for (const char* mode : { "wht128", "none" }) {
+        /* The selection form over the same rows: lengths 5 and 23, a dead page in the table. */
+        const int64_t H = 2, L = 512, R = 64, bs = 8, PG = 3, B = 2, M = 3;
+        const int64_t ROW = L + 4 * (L / 128) + 2 * R;
+        std::vector<uint8_t> row((size_t)PG * bs * ROW);
+        for (int64_t p = 0; p < PG * bs; ++p) {
+            uint8_t* const d = &row[(size_t)p * ROW];
+            for (int64_t c = 0; c < L; ++c)
+                d[c] = (uint8_t)(int8_t)((int)((c * 53 + p * 7) % 255) - 127);
+            for (int64_t b = 0; b < L / 128; ++b) {
+                const float sc = 0.02f * (float)(1 + (b + p) % 4);
+                std::memcpy(d + L + 4 * b, &sc, 4);
+            }
+            for (int64_t c = 0; c < R; ++c) {
+                const uint16_t hb = rad_f32_to_bf16(0.5f * (float)(1 + (p * 3 + c) % 7));
+                std::memcpy(d + L + 4 * (L / 128) + 2 * c, &hb, 2);
+            }
+        }
+        Hand h(mode[0] == 'w' ? "int8 latent rows by selection, kv_rot wht128"
+                              : "int8 latent rows by selection, kv_rot none",
+               "mla_attn_sel_sink", 1e-5);
+        h.dense(RAD_F32, { M, H, L }, hfill(521))
+         .dense(RAD_F32, { M, H, R }, hfill(522))
+         .raw(RAD_I8, { PG, 1, bs, ROW }, row.data())
+         .dense(RAD_I32, { M, B }, [](int64_t i) { return i == 3 ? -1.0f : (float)((i * 5 + 1) % PG); })
+         .idx({ 0, 5, 23 })
+         .dense(RAD_F32, { H }, [](int64_t i) { return 1.5f - 3.0f * (float)i; })
+         .dense(RAD_F32, { M, H, L }, sent, true)
+         .pi("M", M).pi("heads", H).pi("latent_dim", L).pi("rope_dim", R).pi("blocks", B)
+         .pi("block_size", bs).pf("scale", 0.08838834764831845).ps("dtype", "f32")
+         .ps("kv_dtype", "i8").ps("kv_rot", mode);
         hs.push_back(std::move(h));
     }
     {
