@@ -22040,10 +22040,10 @@ static void mla_sink_check(const Plugin& pl, bool sel, int64_t heads, std::vecto
  * comes from the same seed on both sides. */
 static void mla_sink_i8_check(const Plugin& pl, bool sel, int64_t heads,
                               std::vector<int64_t> qlen, std::vector<int64_t> ctx, int64_t window,
-                              int64_t bs, bool rot) {
+                              int64_t bs, bool rot, int stable = -1) {
     const int64_t L = 512, R = 64, row8 = L + 4 * (L / 128) + 2 * R;   /* 656 bytes */
-    SinkOps ob = sink_ops(sel, heads, qlen, ctx, window, bs);
-    SinkOps o8 = sink_ops(sel, heads, qlen, ctx, window, bs);
+    SinkOps ob = sink_ops(sel, heads, qlen, ctx, window, bs, 0, 1, stable);
+    SinkOps o8 = sink_ops(sel, heads, qlen, ctx, window, bs, 0, 1, stable);
     RadTensor& kvb = ob.host[2];
     const int64_t krow = kvb.stride[2], rows = kvb.shape[0] * kvb.shape[2];
     o8.host[2] = T(nullptr, RAD_I8, { kvb.shape[0], 1, bs, row8 });
@@ -22076,8 +22076,9 @@ static void mla_sink_i8_check(const Plugin& pl, bool sel, int64_t heads,
         ob.ps.push_back(PS("kv_rot", "wht128"));
     }
     const char* const what = sel ? "mla_attn_sel_sink_bf16" : "mla_attn_paged_sink_bf16";
-    std::string label = fmt("%s i8%s H=%lld bs=%lld", sel ? "sel_sink" : "paged_sink",
-                            rot ? " wht128" : "", (long long)heads, (long long)bs);
+    std::string label = fmt("%s i8%s H=%lld bs=%lld%s", sel ? "sel_sink" : "paged_sink",
+                            rot ? " wht128" : "", (long long)heads, (long long)bs,
+                            stable >= 0 ? fmt(" stable=%d", stable).c_str() : "");
     for (size_t s = 0; s < ctx.size(); ++s)
         label += fmt(" %lld/%lld", (long long)qlen[s], (long long)ctx[s]);
     const auto* row = find(pl, what);
@@ -40521,6 +40522,11 @@ static void device_phase(const Plugin& pl) {
         for (const bool rot : { false, true }) {
             mla_sink_i8_check(pl, true, 32, { 4, 1 }, { 3000, 4100 }, 0, 4, rot);
             mla_sink_i8_check(pl, true, 8, { 1, 2 }, { 1, 513 }, 0, 4, rot);
+            /* prefill-shaped launches (many rows, stable 0): the split / unsplit forms */
+            mla_sink_i8_check(pl, true, 16, { 512 }, { 4096 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, true, 16, { 200, 100 }, { 2048, 3000 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, true, 16, { 64 }, { 2048 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, false, 16, { 512 }, { 4096 }, 512, 4, rot, 0);
         }
     }
     if (sel("mla_attn_rows_bf16")) {
