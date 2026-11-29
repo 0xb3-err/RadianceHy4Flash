@@ -181,6 +181,32 @@ static inline void row_i8_put(void* cache, int64_t off, int64_t L, int64_t R, co
 
 }  /* namespace */
 
+/* The int8 latent row as ref_mla_attn_*_sink reads it (X-07b): the layout and the rotation the
+ * stores of this file write, so the two sides cannot drift apart. */
+int64_t ref_row_i8_bytes(int64_t L, int64_t R) { return row_i8_bytes(L, R); }
+
+float ref_row_i8_col(const void* row, int64_t c, int64_t L) {
+    const uint8_t* const d = (const uint8_t*)row;
+    return ((const float*)(d + L))[c >> 7] * (float)((const int8_t*)d)[c];
+}
+
+/* R^-1 of the block the store put there: the same matrix (row_rot, the normalised Hadamard, which
+ * is its own inverse), in double as there, so that a difference from the kernel is the kernel's
+ * f32 butterfly and never this. The 1/sqrt(128) is in the matrix, which makes stored = M * latent
+ * and latent = M * stored. */
+void ref_row_unrot(float* v, int64_t L) {
+    const RowRot& M = row_rot();
+    for (int64_t b = 0; b < L / 128; ++b) {
+        float u[128];
+        for (int i = 0; i < 128; ++i) {
+            double y = 0.0;
+            for (int j = 0; j < 128; ++j) y += M.m[i * 128 + j] * (double)v[b * 128 + j];
+            u[i] = (float)y;
+        }
+        for (int i = 0; i < 128; ++i) v[b * 128 + i] = u[i];
+    }
+}
+
 /* ------------------------------------------------------------------ attn_paged */
 /* attn_paged, and attn_paged_sink with `sinks` (one logit a query head, beside the keys in the
  * softmax's denominator and nowhere else): out at operand `oi`. */

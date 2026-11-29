@@ -282,7 +282,20 @@ namespace {
  * the sink joining the denominator once, value = the latent. No mapped key in range: zero. */
 void mla_sink_one(const RadTensor& q, const RadTensor& qr, const RadTensor& kv, const RadTensor& bt,
                   int64_t bt_row, int64_t bs, int64_t lo, int64_t hi, float scale, float sink,
-                  int64_t r, int64_t head, int64_t L, int64_t R, const RadTensor& o) {
+                  int64_t r, int64_t head, int64_t L, int64_t R, const RadTensor& o, bool rot) {
+    /* An int8 row (kv_dtype i8, X-07) is bytes: the codes first, the block scales at byte L, the
+     * rotary columns bf16 at byte L + 4 * (L / 128). Its latent columns are read as the reader
+     * means them -- `scale * code` -- and, when the cache is a rotated one (kv_rot wht128), the
+     * accumulator the row was folded into is un-rotated before the inverse scales it. */
+    const bool i8 = kv.dtype == RAD_I8;
+    const int64_t r0 = i8 ? L + 4 * (L / 128) : L;
+    auto lat = [&](int64_t b, int64_t c) {
+        return i8 ? ref_row_i8_col((const uint8_t*)kv.data + b, c, L) : ldt(&kv, b + c * kv.stride[3]);
+    };
+    auto rop = [&](int64_t b, int64_t c) {
+        return i8 ? bf16_to_f32(*(const uint16_t*)((const uint8_t*)kv.data + b + r0 + 2 * c))
+                  : ldt(&kv, b + (r0 + c) * kv.stride[3]);
+    };
     std::vector<int64_t> base;
     std::vector<float> s;
     base.reserve((size_t)std::max<int64_t>(hi - lo, 0));
@@ -292,11 +305,9 @@ void mla_sink_one(const RadTensor& q, const RadTensor& qr, const RadTensor& kv, 
         const int64_t b = page * kv.stride[0] + (t % bs) * kv.stride[2];
         float v = 0;
         for (int64_t c = 0; c < L; ++c)
-            v += ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]) *
-                 ldt(&kv, b + c * kv.stride[3]);
+            v += ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]) * lat(b, c);
         for (int64_t c = 0; c < R; ++c)
-            v += ldt(&qr, r * qr.stride[0] + head * qr.stride[1] + c * qr.stride[2]) *
-                 ldt(&kv, b + (L + c) * kv.stride[3]);
+            v += ldt(&qr, r * qr.stride[0] + head * qr.stride[1] + c * qr.stride[2]) * rop(b, c);
         base.push_back(b);
         s.push_back(v * scale);
     }
@@ -314,9 +325,12 @@ void mla_sink_one(const RadTensor& q, const RadTensor& qr, const RadTensor& kv, 
     for (size_t j = 0; j < s.size(); ++j) {
         w[j] = ref_exp(s[j] - mx);
         den += w[j];
-        for (int64_t c = 0; c < L; ++c) val[(size_t)c] += w[j] * ldt(&kv, base[j] + c * kv.stride[3]);
+        for (int64_t c = 0; c < L; ++c) val[(size_t)c] += w[j] * lat(base[j], c);
     }
     den += ref_exp(sink - mx);
+    /* kv_rot wht128: the sum is a sum of rotated rows, so the block's rotation is undone before
+     * the inverse scales it -- the order the kernel's out sites take. */
+    if (rot) ref_row_unrot(val.data(), L);
     for (int64_t c = 0; c < L; ++c) stt(&o, ob + c * o.stride[2], val[(size_t)c] / den);
 }
 
@@ -408,10 +422,22 @@ int ref_mla_attn_paged_sink(const RadArgs* a, RadStream) {
     heads_view(q, H, L);
     heads_view(qr, H, R);
     heads_view(o, H, L);
+    /* X-07: `kv_dtype i8` is the int8 latent row (a byte row of L + 4 * (L / 128) + 2 * R
+     * elements), `kv_rot wht128` a cache whose latent columns are the rotated ones; the kernel
+     * reads every pair of them. */
+    const char* const kdt = p_str(a, "kv_dtype", nullptr);
+    const bool i8 = kdt && !std::strcmp(kdt, "i8");
+    const char* const krt = p_str(a, "kv_rot", nullptr);
+    const bool rot = krt && !std::strcmp(krt, "wht128");
+    if ((kdt && !i8 && std::strcmp(kdt, "bf16")) || (krt && !rot && std::strcmp(krt, "none")))
+        return RAD_E_UNSUPPORTED;
+    /* The row layout the int8 path reads is the 128-wide one the rotation is defined on. */
+    if (i8 && L % 128) return RAD_E_UNSUPPORTED;
+    const int64_t kvw = i8 ? ref_row_i8_bytes(L, R) : L + R;
     if (H < 1 || L < 1 || R < 1 || bs < 1 || window < 0 || !std::isfinite(scale) || scale <= 0 ||
         q.rank != 3 || q.shape[0] < 1 || q.shape[1] != H || q.shape[2] != L || qr.rank != 3 ||
         qr.shape[0] != q.shape[0] || qr.shape[1] != H || qr.shape[2] != R || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < L + R || bt.rank != 2 ||
+        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < kvw || bt.rank != 2 ||
         su.rank != 1 || cu.rank != 1 || numel(&cu) != numel(&su) + 1 || o.rank != 3 ||
         o.shape[0] != q.shape[0] || o.shape[1] != H || o.shape[2] != L || !sink_vector_ok(sinks, H))
         return RAD_E_SHAPE;
@@ -433,7 +459,7 @@ int ref_mla_attn_paged_sink(const RadArgs* a, RadStream) {
         const int64_t hi = std::min(pos + 1, bt.shape[1] * bs);
         const int64_t lo = window > 0 ? std::max<int64_t>(0, pos - window + 1) : 0;
         mla_sink_one(q, qr, kv, bt, s, bs, lo, hi, scale,
-                     ldt(&sinks, head * sinks.stride[0]), r, head, L, R, o);
+                     ldt(&sinks, head * sinks.stride[0]), r, head, L, R, o, rot);
     }
     return RAD_OK;
 }
@@ -452,10 +478,19 @@ int ref_mla_attn_sel_sink(const RadArgs* a, RadStream) {
     heads_view(q, H, L);
     heads_view(qr, H, R);
     heads_view(o, H, L);
+    /* kv_dtype / kv_rot as the paged sink reads them. */
+    const char* const kdt = p_str(a, "kv_dtype", nullptr);
+    const bool i8 = kdt && !std::strcmp(kdt, "i8");
+    const char* const krt = p_str(a, "kv_rot", nullptr);
+    const bool rot = krt && !std::strcmp(krt, "wht128");
+    if ((kdt && !i8 && std::strcmp(kdt, "bf16")) || (krt && !rot && std::strcmp(krt, "none")))
+        return RAD_E_UNSUPPORTED;
+    if (i8 && L % 128) return RAD_E_UNSUPPORTED;
+    const int64_t kvw = i8 ? ref_row_i8_bytes(L, R) : L + R;
     if (H < 1 || L < 1 || R < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0 || q.rank != 3 ||
         q.shape[0] < 1 || q.shape[1] != H || q.shape[2] != L || qr.rank != 3 ||
         qr.shape[0] != q.shape[0] || qr.shape[1] != H || qr.shape[2] != R || kv.rank != 4 ||
-        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < L + R || bt.rank != 2 ||
+        kv.shape[1] != 1 || kv.shape[2] != bs || kv.shape[3] < kvw || bt.rank != 2 ||
         bt.shape[0] < q.shape[0] || len.rank != 1 || len.shape[0] < q.shape[0] || o.rank != 3 ||
         o.shape[0] != q.shape[0] || o.shape[1] != H || o.shape[2] != L || !sink_vector_ok(sinks, H))
         return RAD_E_SHAPE;
@@ -471,7 +506,7 @@ int ref_mla_attn_sel_sink(const RadArgs* a, RadStream) {
         const int64_t hi = std::clamp(ld_int(len.dtype, len.data, r * len.stride[0]), (int64_t)0,
                                       bt.shape[1] * bs);
         mla_sink_one(q, qr, kv, bt, r, bs, 0, hi, scale, ldt(&sinks, head * sinks.stride[0]), r,
-                     head, L, R, o);
+                     head, L, R, o, rot);
     }
     return RAD_OK;
 }

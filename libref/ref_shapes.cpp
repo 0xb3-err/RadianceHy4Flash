@@ -1144,10 +1144,15 @@ int ref_mla_attn_paged_sink_shape(const RadParam* p, int n_p, int operand, RadOp
     if (ctx < M) ctx = M;
     const int64_t blocks = (ctx + bs - 1) / bs;
     const uint32_t dtype = act_dt(p, n_p);
+    /* The cache is the query's dtype unless `kv_dtype` names another (X-07: the int8 latent row,
+     * whose row is bytes). */
+    uint32_t kvdt = dt_parse(gs(p, n_p, "kv_dtype"));
+    if (kvdt == (uint32_t)RAD_DT_INVALID) kvdt = dtype;
+    const int64_t kvrow = kvdt == (uint32_t)RAD_I8 ? ref_kv_row_elems(kvdt, (L + R) / 2, R) : L + R;
     Opd o;
     o.t(dtype, { M, H, L });
     o.t(dtype, { M, H, R });
-    o.t(dtype, { blocks, 1, bs, L + R });
+    o.t(kvdt, { blocks, 1, bs, kvrow });
     o.t_idx({ 1, blocks }, blocks, -1, 0);
     o.t_idx({ 1 }, 0, ctx, 0);
     o.t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
@@ -1166,10 +1171,14 @@ int ref_mla_attn_sel_sink_shape(const RadParam* p, int n_p, int operand, RadOpdD
                   pages = std::max((int64_t)2, B * M);
     if (M < 1 || L < 1 || L > 2048 || R < 1 || H < 1 || B < 1 || bs < 1) return RAD_E_UNSUPPORTED;
     const uint32_t dtype = act_dt(p, n_p);
+    /* kv_dtype as the paged sink's. */
+    uint32_t kvdt = dt_parse(gs(p, n_p, "kv_dtype"));
+    if (kvdt == (uint32_t)RAD_DT_INVALID) kvdt = dtype;
+    const int64_t kvrow = kvdt == (uint32_t)RAD_I8 ? ref_kv_row_elems(kvdt, (L + R) / 2, R) : L + R;
     Opd o;
     o.t(dtype, { M, H, L });
     o.t(dtype, { M, H, R });
-    o.t(dtype, { pages, 1, bs, L + R });
+    o.t(kvdt, { pages, 1, bs, kvrow });
     o.t_idx({ M, B }, pages, -1, 0);
     o.t_idx({ M }, 0, B * bs, 0);
     o.t((uint32_t)RAD_F32, { H });

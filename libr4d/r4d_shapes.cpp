@@ -917,12 +917,20 @@ extern "C" int r4d_shape_mla_attn_paged_sink(const RadParam* p, int n_p, int ope
     const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), L = pi(p, n_p, "latent_dim"),
                   R = pi(p, n_p, "rope_dim"), bs = pi(p, n_p, "block_size");
     if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    /* The cache row: bf16's L + R columns, or -- X-07 -- the int8 latent row's bytes, which the
+     * readers of r4d_mla_sink.hip take at `kv_dtype i8` (kv_store_i8 writes them). */
+    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    int64_t kvrow = L + R;
+    if (KV == (uint32_t)RAD_I8) {
+        kvrow = r4d_row_i8::row_elems((L + R) / 2, R);
+        if (kvrow <= 0) return RAD_E_UNSUPPORTED;
+    }
     int64_t ctx = pi(p, n_p, "ctx", 0);
     if (ctx < M) ctx = M;
     const int64_t blocks = (ctx + bs - 1) / bs;
     const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, L),
                                 opd((uint32_t)RAD_BF16, M, h, R),
-                                opd((uint32_t)RAD_BF16, blocks, 1, bs, L + R),
+                                opd(KV, blocks, 1, bs, kvrow),
                                 opd_idx(1, blocks, blocks),
                                 opd_idx(1, 0, 0, ctx),
                                 opd_idx(2, 0, M + 1, -1, (uint32_t)RAD_OPD_F_IDX_CU),
@@ -940,9 +948,16 @@ extern "C" int r4d_shape_mla_attn_sel_sink(const RadParam* p, int n_p, int opera
                   R = pi(p, n_p, "rope_dim"), B = pi(p, n_p, "blocks"),
                   bs = pi(p, n_p, "block_size"), pages = std::max((int64_t)2, B * M);
     if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || B <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    /* kv_dtype as the paged sink's: bf16 columns, or the int8 latent row's bytes. */
+    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    int64_t kvrow = L + R;
+    if (KV == (uint32_t)RAD_I8) {
+        kvrow = r4d_row_i8::row_elems((L + R) / 2, R);
+        if (kvrow <= 0) return RAD_E_UNSUPPORTED;
+    }
     const RadOpdDesc list[] = { opd((uint32_t)RAD_BF16, M, h, L),
                                 opd((uint32_t)RAD_BF16, M, h, R),
-                                opd((uint32_t)RAD_BF16, pages, 1, bs, L + R),
+                                opd(KV, pages, 1, bs, kvrow),
                                 opd_idx(M, B, pages),
                                 opd_idx(M, 0, 0, B * bs),
                                 opd((uint32_t)RAD_F32, h),

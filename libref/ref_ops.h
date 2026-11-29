@@ -104,6 +104,14 @@ int ref_rmsnorm_ihc_junction(const RadArgs*, RadStream);
 int ref_mla_project_kv(const RadArgs*, RadStream);
 int ref_mla_attn_paged_sink(const RadArgs*, RadStream);
 int ref_mla_attn_sel_sink(const RadArgs*, RadStream);
+/* The int8 latent row the stores write and the sinks read (design note X-07), so that the two
+ * sides of it agree by construction: its byte length (L + 4 * (L / 128) + 2 * R), one latent
+ * column as a reader means it (`scale * code`), and the un-rotation of one 128-wide block of an
+ * accumulator a rotated cache was folded into (row_rot's matrix in double). ref_attn.cpp holds
+ * them next to the rotation itself. */
+int64_t ref_row_i8_bytes(int64_t L, int64_t R);
+float ref_row_i8_col(const void* row, int64_t c, int64_t L);
+void ref_row_unrot(float* v, int64_t L);
 int ref_mla_kv_split(const RadArgs*, RadStream);
 int ref_attn_kv_sink(const RadArgs*, RadStream);
 int ref_gate_mul(const RadArgs*, RadStream);
