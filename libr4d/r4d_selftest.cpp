@@ -5101,6 +5101,77 @@ static void kv_store_i8_case(const Plugin& pl) {
        bad ? first : fmt("every live row decodes exactly; %d bytes of other rows touched", touched));
 }
 
+/* kv_store_i8 at `rope_dim` with real data, on the card: the stored row decoded (scale * code)
+ * and un-rotated by the reference's explicit Sylvester Hadamard (ref_common.h row_rot,
+ * M[i][j] = (-1)^popcount(i & j) / sqrt(128)) must give back the latent it was handed, within
+ * the int8 step. The constant-block case cannot see the rotation's column order; this one does,
+ * and the order is what the absorb's rotated query must share. */
+static void kv_store_i8_latent_order_case(const Plugin& pl) {
+    const char* name = "kv_store_i8";
+    if (!sel(name)) return;
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok("kv_store_i8 latent order", false, "row absent"); return; }
+    const int64_t hd = 288, R = 64, L = 2 * hd - R, bs = 4, nb = 2, M = 8,
+                  rowb = r4d_row_i8::row_elems(hd, R);
+    std::vector<uint16_t> hk((size_t)M * hd), hv((size_t)M * hd);
+    std::vector<float> lat((size_t)M * L);
+    uint32_t st = 12345u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffff) / 32768.0f - 1.0f; };
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t c = 0; c < 2 * hd; ++c) {
+            const uint16_t b = h_to_bf16(rnd() * (c % 37 == 0 ? 8.0f : 1.0f));
+            if (c < hd) hk[(size_t)(m * hd + c)] = b; else hv[(size_t)(m * hd + c - hd)] = b;
+            if (c < L) lat[(size_t)(m * L + c)] = h_bf16(b);
+        }
+    std::vector<int32_t> slots((size_t)M);
+    for (int64_t m = 0; m < M; ++m) slots[(size_t)m] = (int32_t)m;
+    const size_t cbytes = (size_t)(nb * bs * rowb);
+    void* d_k = dalloc((size_t)M * hd * 2); void* d_v = dalloc((size_t)M * hd * 2);
+    void* d_sm = dalloc((size_t)M * 4); void* d_c = dalloc(cbytes);
+    if (!d_k || !d_v || !d_sm || !d_c) { ok("kv_store_i8 latent order", false, "hipMalloc failed"); return; }
+    st_memcpy(d_k, hk.data(), (size_t)M * hd * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_v, hv.data(), (size_t)M * hd * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_sm, slots.data(), M * 4, hipMemcpyHostToDevice);
+    st_memset(d_c, 0, cbytes);
+    std::vector<RadTensor> ts = { T(d_k, RAD_BF16, { M, hd }), T(d_v, RAD_BF16, { M, hd }),
+                                  T(d_sm, RAD_I32, { M }), T(d_c, RAD_I8, { nb, 1, bs, rowb }) };
+    std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head_kv", 1),
+                                 PI("block_size", bs), PS("kv_dtype", "i8"), PI("rope_dim", R) };
+    run_case(r, ts, ps);
+    std::vector<uint8_t> got(cbytes);
+    st_memcpy(got.data(), d_c, cbytes, hipMemcpyDeviceToHost);
+    double worst = 0, worst_rel = 0, worst_perm = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const uint8_t* row = &got[(size_t)(m * rowb)];
+        for (int64_t b = 0; b < L / 128; ++b) {
+            float sc = 0; std::memcpy(&sc, row + r4d_row_i8::scales_offset(L) + 4 * b, 4);
+            double y[128], amax = 0;
+            for (int i = 0; i < 128; ++i) y[i] = sc * (double)(int8_t)row[b * 128 + i];
+            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs((double)lat[(size_t)(m * L + b * 128 + i)]));
+            for (int i = 0; i < 128; ++i) {
+                double x = 0;
+                for (int j = 0; j < 128; ++j) x += ((__builtin_popcount(i & j) & 1) ? -1.0 : 1.0) * y[j];
+                x *= 0.08838834764831845;
+                const double e = std::fabs(x - (double)lat[(size_t)(m * L + b * 128 + i)]);
+                worst = std::max(worst, e);
+                worst_rel = std::max(worst_rel, e / (amax > 0 ? amax : 1));
+            }
+            /* the same decode as if the store had rotated in bit-reversed (Walsh) order */
+            for (int i = 0; i < 128; ++i) {
+                double x = 0;
+                for (int j = 0; j < 128; ++j) {
+                    int jr = 0; for (int k = 0; k < 7; ++k) jr |= ((j >> k) & 1) << (6 - k);
+                    x += ((__builtin_popcount(i & jr) & 1) ? -1.0 : 1.0) * y[j];
+                }
+                x *= 0.08838834764831845;
+                worst_perm = std::max(worst_perm, std::fabs(x - (double)lat[(size_t)(m * L + b * 128 + i)]));
+            }
+        }
+    }
+    ok("kv_store_i8 latent order: un-rotates to its input (Sylvester order)", worst_rel < 0.02,
+       fmt("max abs err %.5g, rel to block amax %.5g; under bit-reversed order %.5g", worst, worst_rel, worst_perm));
+}
+
 /* kv_store_i8 at `rope_dim`: Hy4-flash's rotated latent row (design note X-07, [L int8 codes]
  * [L / 128 f32 scales][R rope columns as bf16] at L = 2 * head_dim - R). The fixture is exact so
  * the check is equality: a constant block rotates to 128 c at its first column and 0 everywhere
@@ -37607,7 +37678,7 @@ static void device_phase(const Plugin& pl) {
     kv_store_case(pl, "kv_store_bf16", "bf16", true);
     kv_store_case(pl, "kv_store_fp8",  "fp8_e4m3", false, false);
     kv_store_i8_case(pl);
-    kv_store_i8_latent_case(pl);
+    kv_store_i8_latent_case(pl); kv_store_i8_latent_order_case(pl);
 
     /* --- attention --- */
     attn_numeric_case(pl, "attn_prefill_h256_gqa6_i8", 256, 6, 32, "i8", 0, 256);
