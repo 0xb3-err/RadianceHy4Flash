@@ -36924,8 +36924,10 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
     if (!sp && !sf) return;
     for (const char* mode : { "absorb", "expand" })
         for (int64_t H : { 8, 16, 32, 64 })
-            for (int64_t M : { 1, 3, 9, 33, 130 }) {
+            for (int64_t M : { 1, 3, 9, 33, 130, 512, 2048, 8192 }) {
                 if (H == 64 && (M == 3 || M == 130)) continue;
+                /* prefill heights (X-07: the absorb rotates q_lat at every M a step stages) */
+                if (M > 130 && (H != 16 || std::strcmp(mode, "absorb"))) continue;
                 const bool ab = !std::strcmp(mode, "absorb");
                 const int64_t kd = 192, vd = 256, L = 512, xw = ab ? kd : L, yw = ab ? L : vd;
                 Hy4Rng rng((uint32_t)(H * 13 + M + (ab ? 0 : 99)));
