@@ -2,10 +2,13 @@
  * memory left swappable, its one message, the stall dump's line, and the cgroup v2 swap guard.
  *
  * The guard is exercised on a temporary tree through its explicit root and /proc/self/cgroup
- * arguments; nothing here reads or writes /sys/fs/cgroup. */
+ * arguments, so nothing here writes /sys/fs/cgroup; the once-only log test lets the gate read this
+ * process's swap value, as a real start does. */
 #include "rad_test.h"
 
+#include "device/kfd_evict.h"
 #include "device/pin_gate.h"
+#include "engine_priv.h"
 #include "rad_internal.h"
 
 #include <cstdlib>
@@ -15,6 +18,15 @@
 #include <string>
 
 using namespace rad;
+
+namespace rad {
+/* The once-only gate log is Engine state; this reaches the two members that let the test drive it
+ * without a card and without touching the real cgroup. */
+struct PinGateTestAccess {
+    static void mark_guard_done(Engine& e) { e.pin_swap_checked_ = true; }
+    static bool gate_logged(const Engine& e) { return e.pin_gate_logged_; }
+};
+}  /* namespace rad */
 
 namespace {
 
@@ -64,6 +76,17 @@ TEST(gate_denies_at_one_gib_and_the_message_names_limit_and_remedies) {
     CHECK(has(d.message, "docker --ulimit memlock=-1"));
     CHECK(has(d.message, "ulimit -l unlimited"));
     CHECK(has(d.message, "RADIANCE_ALLOW_SWAPPABLE_PIN=1"));
+    /* One clean sentence: no "pinned, " fragment and no double space. */
+    CHECK(has(d.message, "70.00 GiB of the pinned host memory the cards map is not locked "
+                         "against swap."));
+    CHECK(!has(d.message, "pinned,"));
+    CHECK(!has(d.message, "  "));
+
+    /* The total is named when it is known. */
+    const PinSwapGateDecision known = pin_swap_gate(71 * GiB, 70 * GiB, true, false, 8 * MiB);
+    CHECK(!known.allow);
+    CHECK(has(known.message, "70.00 GiB of the 71.00 GiB of host memory the cards map is not "
+                             "locked against swap."));
 
     const PinSwapGateDecision unlimited = pin_swap_gate(70 * GiB, 70 * GiB, true, false, -2);
     CHECK(has(unlimited.message, "unlimited"));
@@ -80,6 +103,12 @@ TEST(dump_line_is_composed_only_when_eviction_grew_and_memory_is_unlocked) {
     CHECK(has(line, "RLIMIT_MEMLOCK"));
     CHECK(has(line, "70.00 GiB"));
     CHECK(has(line, "systemd LimitMEMLOCK=infinity"));
+    CHECK(has(line, "70.00 GiB of the pinned host memory the cards map is not locked "
+                    "against swap."));
+    CHECK(!has(line, "pinned,"));
+    CHECK(!has(line, "  "));
+    /* The dump carries the gate's one wording, not a copy of it. */
+    CHECK(has(line, pin_swap_message(70 * GiB, 70 * GiB, 8 * MiB)));
     CHECK_EQ(line, pin_swap_dump_line(70 * GiB, 8 * MiB));
 }
 
@@ -146,6 +175,57 @@ TEST(swap_guard_writes_zero_once_and_is_a_noop_on_v1) {
     CHECK(d.action == SwapMaxAction::no_swap_max);
     CHECK(!d.swap_blocked);
     CHECK(has(d.message, "does not exist"));
+}
+
+/* serve() calls the gate and run_server() calls it again: an allowed start must print its line
+ * once. The guard is marked as already run, so the test never engages it or writes the real
+ * cgroup. */
+TEST(the_allowed_gate_line_is_logged_once_per_engine) {
+    const int64_t saved_locked = pin_lock_tally().locked.load();
+    const int64_t saved_unlocked = pin_lock_tally().unlocked.load();
+    const char* const old_env = std::getenv(kPinSwapGateOverrideEnv);
+    const Log saved_level = log_level();
+    struct Restore {
+        int64_t     locked, unlocked;
+        std::string env;
+        bool        had_env;
+        Log         level;
+        ~Restore() {
+            pin_lock_tally().locked.store(locked);
+            pin_lock_tally().unlocked.store(unlocked);
+            if (had_env) setenv(kPinSwapGateOverrideEnv, env.c_str(), 1);
+            else unsetenv(kPinSwapGateOverrideEnv);
+            log_set_level(level);
+        }
+    } restore{saved_locked, saved_unlocked, old_env ? old_env : "", old_env != nullptr,
+              saved_level};
+
+    setenv(kPinSwapGateOverrideEnv, "1", 1);
+    log_set_level(Log::Info);
+    pin_lock_tally().locked.store(68 * GiB);
+    pin_lock_tally().unlocked.store(2 * GiB);
+
+    Config config;
+    Engine engine(config);
+    PinGateTestAccess::mark_guard_done(engine);
+    int first = RAD_E_UNSUPPORTED, second = RAD_E_UNSUPPORTED;
+    const std::string out = stderr_of([&] {
+        first = engine.pin_swap_guard_and_gate();
+        second = engine.pin_swap_guard_and_gate();
+    });
+    CHECK_EQ(first, RAD_OK);
+    CHECK_EQ(second, RAD_OK);
+    CHECK(PinGateTestAccess::gate_logged(engine));
+
+    size_t lines = 0;
+    for (size_t at = out.find("pin swap gate:"); at != std::string::npos;
+         at = out.find("pin swap gate:", at + 1))
+        ++lines;
+    CHECK_EQ(lines, (size_t)1);
+    CHECK(has(out, "2.00 GiB of the 70.00 GiB of host memory the cards map is not locked "
+                   "against swap."));
+    CHECK(!has(out, "pinned,"));
+    CHECK(!has(out, "  "));
 }
 
 TEST(process_can_swap_reads_zero_and_host_swap) {

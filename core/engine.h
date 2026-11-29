@@ -247,6 +247,7 @@ private:
     friend struct TableResolveTestAccess;
     friend struct LoadGateTestAccess;
     friend struct EngineArenaTestAccess;
+    friend struct PinGateTestAccess;
     /* One thread per tensor-parallel rank, each owning one device. Ranks share the address
      * space, so there is no IPC or serialisation and the step batch is shared by pointer rather
      * than broadcast (spec §1). */
@@ -1075,6 +1076,7 @@ private:
     bool        probed_ = false;
     int64_t     memlock_soft_ = -1;
     bool        pin_swap_checked_ = false;
+    bool        pin_gate_logged_ = false;   /* the allowed gate line has been said */
     std::string io_uring_;
     /* The last /diagnostics hardware reading, reused for kDiagReuseNs. The SMU answers the card
      * files under the driver's power-management lock, so a polling client must not become a

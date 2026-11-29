@@ -44,10 +44,10 @@ std::string pin_swap_message(int64_t pinned_bytes, int64_t unlocked_bytes,
                              int64_t memlock_soft) {
     const std::string pinned =
         pinned_bytes > unlocked_bytes
-            ? fmt("%s of the %s pinned, ", humanb(unlocked_bytes).c_str(),
+            ? fmt("%s of the %s of host memory", humanb(unlocked_bytes).c_str(),
                   humanb(pinned_bytes).c_str())
-            : fmt("%s of the pinned ", humanb(unlocked_bytes).c_str());
-    return fmt("RLIMIT_MEMLOCK is %s: %s host memory the cards map is not locked against swap. "
+            : fmt("%s of the pinned host memory", humanb(unlocked_bytes).c_str());
+    return fmt("RLIMIT_MEMLOCK is %s: %s the cards map is not locked against swap. "
                "If this process can still swap, reclaim may swap it out, and every swap-out "
                "evicts every queue of this process on every card until the pages are read back "
                "in; raise the limit (systemd LimitMEMLOCK=infinity, docker --ulimit memlock=-1, "

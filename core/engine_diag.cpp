@@ -207,11 +207,18 @@ int Engine::pin_swap_guard_and_gate() {
         return RAD_E_UNSUPPORTED;
     }
     /* Allowed with unlocked memory: the report's W line already says the state below the 1 GiB
-     * threshold; say the gate's reason only when it is not that warning (override or guard). */
-    if (unlocked > 0 && !swap_active)
-        RAD_INFO("%s", d.message.c_str());
-    else if (unlocked > 0 && swap_active && override_set)
-        RAD_WARN("%s", d.message.c_str());
+     * threshold; say the gate's reason only when it is not that warning (override or guard).
+     * serve() and run_server() both call this, so the same decision is said once per process; a
+     * refusal above returns at once and is always logged. */
+    if (!pin_gate_logged_ && unlocked > 0) {
+        if (!swap_active) {
+            pin_gate_logged_ = true;
+            RAD_INFO("%s", d.message.c_str());
+        } else if (override_set) {
+            pin_gate_logged_ = true;
+            RAD_WARN("%s", d.message.c_str());
+        }
+    }
     return RAD_OK;
 }
 
