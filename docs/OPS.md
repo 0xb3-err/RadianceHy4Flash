@@ -4115,6 +4115,11 @@ maximum is taken (libref shifts by the maximum of the scores and the sink).
   of exactly the values the reader means, byte for byte, through every launch form and at both
   `kv_rot` values, and against an f64 un-rotation of the same accumulator; `r4d_selftest` runs the
   pair on the card against libref.
+- **`kb`** (both ops, a launch axis, 1 or 2, default 2) is the count of LDS key buffers: 2
+  double-buffers the next 16-token chunk, which is already in registers while the current one is
+  multiplied, so its store waits for no barrier; 1 stores the chunk in place, which costs a third
+  barrier a chunk and halves the LDS (a workgroup more a WGP). The bytes are the same under both;
+  `rad-tune` picks it per geometry.
 - **`attn_kv_sink`** is dense attention over separate keys and values (the non-absorbed prefill).
   `cu_q`, `cu_k` hold absolute offsets into `q` and into `k` / `v`; sequence `s` has `m_s` query
   rows and `n_s >= m_s` key rows (otherwise `RAD_E_SHAPE`), query `i` sits at key index

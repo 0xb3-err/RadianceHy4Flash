@@ -19,7 +19,8 @@
  * [128 quarter, 128 quarter + 128) and rotary columns [16 quarter, 16 quarter + 16); the four
  * partial dots meet in LDS and every wave adds them in the order 0, 1, 2, 3, so all four hold the
  * same scores. P goes to the value product as bf16 high part plus bf16 remainder. The next chunk's
- * keys are fetched into registers while the current one is multiplied; two barriers a chunk.
+ * keys are fetched into registers while the current one is multiplied; two barriers a chunk, or
+ * three with one key buffer (`kb` 1, K-41: half the LDS for a second workgroup a WGP).
  *
  * The stable law (WP16 perf.md 3.4.1, anchored at the row's first visible key): a row's range
  * [lo, hi) is cut into slots of 64 tokens with a window and of 128 at window 0 and in the selection
@@ -232,8 +233,10 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
 }
 
 /* FUSED: the fused form (m.fused), its own instance so its accumulator's registers do not touch
- * the other forms' schedule. */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED>
+ * the other forms' schedule. KB: key buffers in LDS (K-41's `kb` axis). 2 double-buffers the
+ * fetched chunk so its store never waits for the chunk being read; 1 stores in place and costs a
+ * third barrier a chunk, for half the LDS (a second workgroup a WGP). */
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2>
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m,
@@ -245,10 +248,15 @@ __device__ __forceinline__ void mla_sink_rows_body(
     constexpr int kChunkPieces = 16 * kRowPieces;
     constexpr int LOADS = (kChunkPieces + NT - 1) / NT;
     static_assert(LOADS <= 32, "staged mask bits");
-    __shared__ __align__(16) uint16_t keys[2][16 * kPitch];
+    static_assert(KB == 1 || KB == 2, "one key buffer or two");
+    /* The buffer a chunk reads and the one its successor is stored into: the same buffer when
+     * there is only one, hence the mask on the chunk's slot index. */
+    constexpr int KMASK = KB - 1;
+    __shared__ __align__(16) uint16_t keys[KB][16 * kPitch];
     /* The int8 row's four block scales a token, two chunks ahead with its row: the piece that
      * carries them belongs to the thread that loads it, and the code pieces that need them belong
-     * to other threads, so they wait in LDS rather than travel in registers. */
+     * to other threads, so they wait in LDS rather than travel in registers. They stay two slots
+     * under `kb` 1 as well: a slot is 256 bytes, and the in-place key store does not touch them. */
     __shared__ __align__(16) float row_scale[2][KV8 ? 16 : 1][4];
     __shared__ __align__(32) float partial[HG * 4][32 * 8];
     __shared__ int visible[2][16];
@@ -380,7 +388,10 @@ __device__ __forceinline__ void mla_sink_rows_body(
             staged_ok = ok ? staged_ok | 1u << j : staged_ok & ~(1u << j);
         }
     };
+    /* `b` is the chunk's slot (the one the next chunk reads): the keys go to the buffer slot `b`
+     * maps to, the visibility mask always to slot `b`. */
     auto stash = [&](int b) {
+        const int slot = b & KMASK;
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
             const int flat = tid + j * NT;
@@ -393,15 +404,15 @@ __device__ __forceinline__ void mla_sink_rows_body(
                 if (piece < D / 16) {
                     uint4 lo, hi;
                     r4d_row_i8::decode16(staged[j], row_scale[b][token][piece >> 3], lo, hi);
-                    uint16_t* const dst = keys[b] + token * kPitch + piece * 16;
+                    uint16_t* const dst = keys[slot] + token * kPitch + piece * 16;
                     *(uint4*)dst = lo;
                     *(uint4*)(dst + 8) = hi;
                 } else if (piece > D / 16) {
                     /* The rope columns, 16 bytes a piece: copied as they arrived. */
-                    *(uint4*)(keys[b] + token * kPitch + D + (piece - D / 16 - 1) * 8) = staged[j];
+                    *(uint4*)(keys[slot] + token * kPitch + D + (piece - D / 16 - 1) * 8) = staged[j];
                 }
             } else {
-                *(uint4*)(keys[b] + token * kPitch + piece * 8) = staged[j];
+                *(uint4*)(keys[slot] + token * kPitch + piece * 8) = staged[j];
             }
             if (!piece) visible[b][token] = (int)(staged_ok >> j & 1u);
         }
@@ -485,7 +496,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
             if (start + 32 < end) ahead = token_at(start + 32 + tid);
             row_load_scale(buf, tid, ahead);
         }
-        const uint16_t* tile = keys[buf];
+        const uint16_t* tile = keys[buf & KMASK];
         v8f dot = { 0 };
 #pragma unroll
         for (int s = 0; s < 8; ++s)
@@ -549,7 +560,11 @@ __device__ __forceinline__ void mla_sink_rows_body(
             value[mt] = mma(v, ph.f, value[mt]);
             value[mt] = mma(v, pl.f, value[mt]);
         }
-        if (more) stash(buf ^ 1);
+        if (more) {
+            /* One buffer: every wave's reads of the chunk are done before it is overwritten. */
+            if constexpr (KB == 1) __syncthreads();
+            stash(buf ^ 1);
+        }
         if (tid < 16) rows_at[buf][tid] = ahead;
         __syncthreads();
         buf ^= 1;
@@ -678,7 +693,7 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
  * is the vector-cache one; the paged form's range and table slice are read in front of it (K-29).
  * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
  * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
-template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH>
+template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m) {
@@ -693,8 +708,8 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         __syncthreads();
     }
     if (CH::on) r4d_chain_wait_vec();
-    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED>(q, qrot, kv, bt, used, cu, len, sinks, out, scratch,
-                                                  m, pro, span_pages);
+    mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB>(q, qrot, kv, bt, used, cu, len, sinks, out,
+                                                      scratch, m, pro, span_pages);
     if (CH::on) r4d_chain_done();
 }
 
@@ -760,7 +775,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r4d_geti_or(a, "window", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    const long stable = r4d_geti_or(a, "stable", 0);
+    const long stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -792,7 +807,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
      * the rotation of the out columns is defined on the same block. */
     if (kv8 && kvw <= 0) return RAD_E_SHAPE;
     if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD ||
-        stable < 0 || stable > 1 || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
+        stable < 0 || stable > 1 || (kb != 1 && kb != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
         window > INT_MAX || !std::isfinite(scale) || scale <= 0 || q.rank != 3 || rows < 1 ||
         rows > 65535 || !row_tensor_ok(q, rows, heads, D) || !row_tensor_ok(qr, rows, heads, RD) ||
         !row_tensor_ok(o, rows, heads, D) || kv.rank != 4 || kv.shape[0] < 1 ||
@@ -958,13 +973,16 @@ int sink_body(const RadArgs* a, RadStream stream) {
     auto* op = (uint16_t*)o.data;
     auto* scr = (float*)a->scratch;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;   /* decode heights */
-#define SINK_EMIT3(HG, WD, K8, FU, CH)                                                             \
-    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH>),                                     \
+#define SINK_EMIT4(HG, WD, K8, FU, CH, KB)                                                         \
+    R4D_EMIT(stream, (mla_sink_rows<HG, WD, K8, SEL, FU, CH, KB>),                                 \
              dim3((unsigned)rows, (unsigned)((heads + 16 * HG - 1) / (16 * HG)), (unsigned)splits), \
              dim3(HG * 128), 0, qp, rp, kp, bp, up, cp, lp, sp, op, scr, m)
-#define SINK_EMIT2(HG, WD, K8, FU)                                                                 \
-    (chain ? SINK_EMIT3(HG, WD, K8, FU, r4dchain) : SINK_EMIT3(HG, WD, K8, FU, R4dUnchained))
-#define SINK_EMIT(HG, WD, K8) (fused ? SINK_EMIT2(HG, WD, K8, true) : SINK_EMIT2(HG, WD, K8, false))
+#define SINK_EMIT3(HG, WD, K8, FU, KB)                                                             \
+    (chain ? SINK_EMIT4(HG, WD, K8, FU, r4dchain, KB) : SINK_EMIT4(HG, WD, K8, FU, R4dUnchained, KB))
+#define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
+    (fused ? SINK_EMIT3(HG, WD, K8, true, KB) : SINK_EMIT3(HG, WD, K8, false, KB))
+/* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
+#define SINK_EMIT(HG, WD, K8) (kb == 1 ? SINK_EMIT2(HG, WD, K8, 1) : SINK_EMIT2(HG, WD, K8, 2))
     int rc;
     if (kv8) {
         if (hg == 4) rc = SINK_EMIT(4, true, true);
@@ -979,6 +997,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
 #undef SINK_EMIT
 #undef SINK_EMIT2
 #undef SINK_EMIT3
+#undef SINK_EMIT4
     if (rc == RAD_OK && splits > 1)
         rc = chain ? R4D_EMIT(stream, (merge_sink<r4dchain>), dim3((unsigned)rows, (unsigned)heads),
                               dim3(128), 0, (const float*)scr, sp, op, m)
