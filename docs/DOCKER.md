@@ -118,8 +118,16 @@ The options:
   container and `ram` refuses the start. On the cards, every pinned range the cards read (the
   host pool, the prefix cache's host tier, the copied tables) is also locked against swap when the
   limit allows: the cards map it without pinning its pages, so a swapped-out page evicts every
-  queue of the process on every card until it is read back. Under a smaller limit the start goes
-  on and the report warns (`pinned-unlocked`). The compose files set it.
+  queue of the process on every card until it is read back. Under a smaller limit the engine first
+  tries to make the process unswappable where it can: when any pinned range is unlocked it writes
+  0 to this process's own cgroup v2 `memory.swap.max`. A default container mounts `/sys/fs/cgroup`
+  read-only (measured: `cgroup2 (ro,...)`, the write failing with `Read-only file system`) and has
+  an 8 MiB memlock limit, so the engine logs one line and leaves the file alone. A start with
+  1 GiB or more of card-mapped host memory unlocked is then refused before it serves, with the
+  remedy in the message, instead of warning and serving; `--ulimit memlock=-1` (compose:
+  `ulimits: { memlock: -1 }`) lets the existing mlock path lock the pool and the start proceeds,
+  and `RADIANCE_ALLOW_SWAPPABLE_PIN=1` serves anyway and accepts the stall risk. The compose files
+  set it.
 - `--network host`: the server binds the host's addresses directly, IPv4 and IPv6, with no NAT in
   front of it.
 - `-v /srv/radiance-ngram:/srv/radiance-ngram:ro` where `ngram-placement` is `ram=DIR`: the tmpfs

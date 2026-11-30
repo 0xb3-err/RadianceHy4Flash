@@ -64,9 +64,11 @@ int64_t kfd_evicted_ms(const std::string& proc_root, long pid, uint32_t gpu_id);
 int64_t status_bytes(const std::string& status_path, const char* key);
 
 /* The dump's line for cards (ordinal, gpu_id). `last` holds each gpu_id's count at the previous
- * call and is updated, so the line gives the growth since then. */
+ * call and is updated, so the line gives the growth since then. When `grew` is not null it
+ * receives the sum of the positive growth, which the stall dump uses to decide whether to add the
+ * pin gate's line. */
 std::string evict_line(const std::string& proc_root, const std::string& status_path, long pid,
                        const std::vector<std::pair<int, uint32_t>>& cards,
-                       std::map<uint32_t, int64_t>* last);
+                       std::map<uint32_t, int64_t>* last, int64_t* grew = nullptr);
 
 }  /* namespace rad */

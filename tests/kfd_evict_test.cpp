@@ -135,7 +135,9 @@ TEST(the_dump_line_gives_each_cards_eviction_its_growth_and_swap) {
     std::vector<std::pair<int, uint32_t>> cards;
     for (int i = 0; i < 4; ++i) cards.emplace_back(i, ids[i]);
     std::map<uint32_t, int64_t> last;
-    std::string a = evict_line(t.root + "/proc", t.root + "/status", 77, cards, &last);
+    int64_t grew = -1;
+    std::string a = evict_line(t.root + "/proc", t.root + "/status", 77, cards, &last, &grew);
+    CHECK_EQ(grew, 0);   /* nothing to compare against yet */
     CHECK(a.find(" card 0 18709, card 1 18744") != std::string::npos);
     CHECK(a.find("(+") == std::string::npos);   /* nothing to compare against yet */
     CHECK(a.find("card 3 18696") != std::string::npos);
@@ -144,14 +146,20 @@ TEST(the_dump_line_gives_each_cards_eviction_its_growth_and_swap) {
 
     for (int i = 0; i < 4; ++i)
         t.put(fmt("/proc/77/stats_%u/evicted_ms", ids[i]), fmt("%lld\n", (long long)after[i]));
-    std::string b = evict_line(t.root + "/proc", t.root + "/status", 77, cards, &last);
+    grew = -1;
+    std::string b = evict_line(t.root + "/proc", t.root + "/status", 77, cards, &last, &grew);
+    int64_t grew_sum = 0;
+    for (int i = 0; i < 4; ++i) grew_sum += after[i] - before[i];
+    CHECK_EQ(grew, grew_sum);
     for (int i = 0; i < 4; ++i)
         CHECK(b.find(fmt("card %d %lld (+%lld)", i, (long long)after[i],
                          (long long)(after[i] - before[i]))) != std::string::npos);
 
     /* A card the driver does not list is "?", not a number, and has no growth. */
     cards.emplace_back(4, 999);
-    std::string c = evict_line(t.root + "/proc", t.root + "/missing", 77, cards, &last);
+    grew = -1;
+    std::string c = evict_line(t.root + "/proc", t.root + "/missing", 77, cards, &last, &grew);
+    CHECK_EQ(grew, 0);
     CHECK(c.find("card 4 ?") != std::string::npos);
     CHECK(c.find("card 0 35429 (+0)") != std::string::npos);
     CHECK(c.find("VmSwap ?, VmLck ?") != std::string::npos);

@@ -204,6 +204,12 @@ public:
      * never came up still logs its setup. The report then repeats the error on an E line, so the
      * log's tail shows it. */
     void print_startup_report(int status);
+    /* The pin swap guard and gate, run once after the pin/lock accounting is final and before
+     * the server accepts work: memory.swap.max=0 on this process's own cgroup when some pinned
+     * memory is unlocked (core/device/pin_gate.h), then RAD_E_UNSUPPORTED with the gate's message
+     * when the process can still swap and 1 GiB or more is unlocked, unless
+     * RADIANCE_ALLOW_SWAPPABLE_PIN=1. RAD_OK when the start may go on. */
+    int pin_swap_guard_and_gate();
     /* The report as JSON, with the hardware re-read, since link and clock state only mean
      * something under load (/diagnostics). The reading is reused for a second and covers only the
      * serving cards' power-management files (hardware_facts). */
@@ -241,6 +247,7 @@ private:
     friend struct TableResolveTestAccess;
     friend struct LoadGateTestAccess;
     friend struct EngineArenaTestAccess;
+    friend struct PinGateTestAccess;
     /* One thread per tensor-parallel rank, each owning one device. Ranks share the address
      * space, so there is no IPC or serialisation and the step batch is shared by pointer rather
      * than broadcast (spec §1). */
@@ -1068,6 +1075,8 @@ private:
      * /diagnostics request. */
     bool        probed_ = false;
     int64_t     memlock_soft_ = -1;
+    bool        pin_swap_checked_ = false;
+    bool        pin_gate_logged_ = false;   /* the allowed gate line has been said */
     std::string io_uring_;
     /* The last /diagnostics hardware reading, reused for kDiagReuseNs. The SMU answers the card
      * files under the driver's power-management lock, so a polling client must not become a

@@ -80,9 +80,10 @@ int64_t status_bytes(const std::string& status_path, const char* key) {
 
 std::string evict_line(const std::string& proc_root, const std::string& status_path, long pid,
                        const std::vector<std::pair<int, uint32_t>>& cards,
-                       std::map<uint32_t, int64_t>* last) {
+                       std::map<uint32_t, int64_t>* last, int64_t* grew) {
     std::string o = "driver queue eviction (KFD evicted_ms, in all / since the last dump):";
     bool first = true;
+    if (grew) *grew = 0;
     for (const auto& [ord, id] : cards) {
         const int64_t ms = kfd_evicted_ms(proc_root, pid, id);
         o += fmt("%s card %d ", first ? "" : ",", ord);
@@ -93,8 +94,10 @@ std::string evict_line(const std::string& proc_root, const std::string& status_p
         }
         o += fmt("%" PRId64, ms);
         auto it = last->find(id);
-        if (it != last->end() && it->second >= 0 && ms >= it->second)
+        if (it != last->end() && it->second >= 0 && ms >= it->second) {
             o += fmt(" (+%" PRId64 ")", ms - it->second);
+            if (grew) *grew += ms - it->second;
+        }
         (*last)[id] = ms;
     }
     const int64_t swap = status_bytes(status_path, "VmSwap");
