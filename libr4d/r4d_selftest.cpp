@@ -5101,6 +5101,77 @@ static void kv_store_i8_case(const Plugin& pl) {
        bad ? first : fmt("every live row decodes exactly; %d bytes of other rows touched", touched));
 }
 
+/* kv_store_i8 at `rope_dim` with real data, on the card: the stored row decoded (scale * code)
+ * and un-rotated by the reference's explicit Sylvester Hadamard (ref_common.h row_rot,
+ * M[i][j] = (-1)^popcount(i & j) / sqrt(128)) must give back the latent it was handed, within
+ * the int8 step. The constant-block case cannot see the rotation's column order; this one does,
+ * and the order is what the absorb's rotated query must share. */
+static void kv_store_i8_latent_order_case(const Plugin& pl) {
+    const char* name = "kv_store_i8";
+    if (!sel(name)) return;
+    const RadKernelInfo* r = find(pl, name);
+    if (!r) { ok("kv_store_i8 latent order", false, "row absent"); return; }
+    const int64_t hd = 288, R = 64, L = 2 * hd - R, bs = 4, nb = 2, M = 8,
+                  rowb = r4d_row_i8::row_elems(hd, R);
+    std::vector<uint16_t> hk((size_t)M * hd), hv((size_t)M * hd);
+    std::vector<float> lat((size_t)M * L);
+    uint32_t st = 12345u;
+    auto rnd = [&]() { st = st * 1664525u + 1013904223u; return ((st >> 8) & 0xffff) / 32768.0f - 1.0f; };
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t c = 0; c < 2 * hd; ++c) {
+            const uint16_t b = h_to_bf16(rnd() * (c % 37 == 0 ? 8.0f : 1.0f));
+            if (c < hd) hk[(size_t)(m * hd + c)] = b; else hv[(size_t)(m * hd + c - hd)] = b;
+            if (c < L) lat[(size_t)(m * L + c)] = h_bf16(b);
+        }
+    std::vector<int32_t> slots((size_t)M);
+    for (int64_t m = 0; m < M; ++m) slots[(size_t)m] = (int32_t)m;
+    const size_t cbytes = (size_t)(nb * bs * rowb);
+    void* d_k = dalloc((size_t)M * hd * 2); void* d_v = dalloc((size_t)M * hd * 2);
+    void* d_sm = dalloc((size_t)M * 4); void* d_c = dalloc(cbytes);
+    if (!d_k || !d_v || !d_sm || !d_c) { ok("kv_store_i8 latent order", false, "hipMalloc failed"); return; }
+    st_memcpy(d_k, hk.data(), (size_t)M * hd * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_v, hv.data(), (size_t)M * hd * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_sm, slots.data(), M * 4, hipMemcpyHostToDevice);
+    st_memset(d_c, 0, cbytes);
+    std::vector<RadTensor> ts = { T(d_k, RAD_BF16, { M, hd }), T(d_v, RAD_BF16, { M, hd }),
+                                  T(d_sm, RAD_I32, { M }), T(d_c, RAD_I8, { nb, 1, bs, rowb }) };
+    std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head_kv", 1),
+                                 PI("block_size", bs), PS("kv_dtype", "i8"), PI("rope_dim", R) };
+    run_case(r, ts, ps);
+    std::vector<uint8_t> got(cbytes);
+    st_memcpy(got.data(), d_c, cbytes, hipMemcpyDeviceToHost);
+    double worst = 0, worst_rel = 0, worst_perm = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const uint8_t* row = &got[(size_t)(m * rowb)];
+        for (int64_t b = 0; b < L / 128; ++b) {
+            float sc = 0; std::memcpy(&sc, row + r4d_row_i8::scales_offset(L) + 4 * b, 4);
+            double y[128], amax = 0;
+            for (int i = 0; i < 128; ++i) y[i] = sc * (double)(int8_t)row[b * 128 + i];
+            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs((double)lat[(size_t)(m * L + b * 128 + i)]));
+            for (int i = 0; i < 128; ++i) {
+                double x = 0;
+                for (int j = 0; j < 128; ++j) x += ((__builtin_popcount(i & j) & 1) ? -1.0 : 1.0) * y[j];
+                x *= 0.08838834764831845;
+                const double e = std::fabs(x - (double)lat[(size_t)(m * L + b * 128 + i)]);
+                worst = std::max(worst, e);
+                worst_rel = std::max(worst_rel, e / (amax > 0 ? amax : 1));
+            }
+            /* the same decode as if the store had rotated in bit-reversed (Walsh) order */
+            for (int i = 0; i < 128; ++i) {
+                double x = 0;
+                for (int j = 0; j < 128; ++j) {
+                    int jr = 0; for (int k = 0; k < 7; ++k) jr |= ((j >> k) & 1) << (6 - k);
+                    x += ((__builtin_popcount(i & jr) & 1) ? -1.0 : 1.0) * y[j];
+                }
+                x *= 0.08838834764831845;
+                worst_perm = std::max(worst_perm, std::fabs(x - (double)lat[(size_t)(m * L + b * 128 + i)]));
+            }
+        }
+    }
+    ok("kv_store_i8 latent order: un-rotates to its input (Sylvester order)", worst_rel < 0.02,
+       fmt("max abs err %.5g, rel to block amax %.5g; under bit-reversed order %.5g", worst, worst_rel, worst_perm));
+}
+
 /* kv_store_i8 at `rope_dim`: Hy4-flash's rotated latent row (design note X-07, [L int8 codes]
  * [L / 128 f32 scales][R rope columns as bf16] at L = 2 * head_dim - R). The fixture is exact so
  * the check is equality: a constant block rotates to 128 c at its first column and 0 everywhere
@@ -22040,10 +22111,10 @@ static void mla_sink_check(const Plugin& pl, bool sel, int64_t heads, std::vecto
  * comes from the same seed on both sides. */
 static void mla_sink_i8_check(const Plugin& pl, bool sel, int64_t heads,
                               std::vector<int64_t> qlen, std::vector<int64_t> ctx, int64_t window,
-                              int64_t bs, bool rot) {
+                              int64_t bs, bool rot, int stable = -1) {
     const int64_t L = 512, R = 64, row8 = L + 4 * (L / 128) + 2 * R;   /* 656 bytes */
-    SinkOps ob = sink_ops(sel, heads, qlen, ctx, window, bs);
-    SinkOps o8 = sink_ops(sel, heads, qlen, ctx, window, bs);
+    SinkOps ob = sink_ops(sel, heads, qlen, ctx, window, bs, 0, 1, stable);
+    SinkOps o8 = sink_ops(sel, heads, qlen, ctx, window, bs, 0, 1, stable);
     RadTensor& kvb = ob.host[2];
     const int64_t krow = kvb.stride[2], rows = kvb.shape[0] * kvb.shape[2];
     o8.host[2] = T(nullptr, RAD_I8, { kvb.shape[0], 1, bs, row8 });
@@ -22076,8 +22147,9 @@ static void mla_sink_i8_check(const Plugin& pl, bool sel, int64_t heads,
         ob.ps.push_back(PS("kv_rot", "wht128"));
     }
     const char* const what = sel ? "mla_attn_sel_sink_bf16" : "mla_attn_paged_sink_bf16";
-    std::string label = fmt("%s i8%s H=%lld bs=%lld", sel ? "sel_sink" : "paged_sink",
-                            rot ? " wht128" : "", (long long)heads, (long long)bs);
+    std::string label = fmt("%s i8%s H=%lld bs=%lld%s", sel ? "sel_sink" : "paged_sink",
+                            rot ? " wht128" : "", (long long)heads, (long long)bs,
+                            stable >= 0 ? fmt(" stable=%d", stable).c_str() : "");
     for (size_t s = 0; s < ctx.size(); ++s)
         label += fmt(" %lld/%lld", (long long)qlen[s], (long long)ctx[s]);
     const auto* row = find(pl, what);
@@ -36923,8 +36995,10 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
     if (!sp && !sf) return;
     for (const char* mode : { "absorb", "expand" })
         for (int64_t H : { 8, 16, 32, 64 })
-            for (int64_t M : { 1, 3, 9, 33, 130 }) {
+            for (int64_t M : { 1, 3, 9, 33, 130, 512, 2048, 8192 }) {
                 if (H == 64 && (M == 3 || M == 130)) continue;
+                /* prefill heights (X-07: the absorb rotates q_lat at every M a step stages) */
+                if (M > 130 && (H != 16 || std::strcmp(mode, "absorb"))) continue;
                 const bool ab = !std::strcmp(mode, "absorb");
                 const int64_t kd = 192, vd = 256, L = 512, xw = ab ? kd : L, yw = ab ? L : vd;
                 Hy4Rng rng((uint32_t)(H * 13 + M + (ab ? 0 : 99)));
@@ -36941,6 +37015,14 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
                 hy_check(pl, "mla_project_kv_bf16",
                          fmt("mla_project_kv %s vs libref: heads %lld M %lld", mode, (long long)H,
                              (long long)M), ps, ops);
+                /* X-07: the rotated frame. The absorb's row is R(q_lat) -- the wave's f32 butterfly
+                 * against libref's double matrix, so one bf16 ulp: ops[2]'s bound already is that. */
+                if (ab) {
+                    ps.push_back(PS("kv_rot", "wht128"));
+                    hy_check(pl, "mla_project_kv_bf16",
+                             fmt("mla_project_kv absorb kv_rot wht128 vs libref: heads %lld M %lld",
+                                 (long long)H, (long long)M), ps, ops);
+                }
             }
     /* The law (r4d_mla_kv_bf16.hip, WP16.3): a token's bytes are its own row's, whatever M, `mb`
      * (every value of the row's axis), the chained form or the operand layout (16-byte fragments
@@ -36979,16 +37061,18 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
                 t.stride[0] = pitch;
                 return t;
             };
-            auto prm = [&](int64_t m, long long mb, long long chain, bool gate, long long stage) {
+            auto prm = [&](int64_t m, long long mb, long long chain, bool gate, long long stage,
+                           const char* kv_rot = nullptr) {
                 std::vector<RadParam> ps = { PI("M", m), PI("heads", H), PI("k_dim", kd), PI("v_dim", vd),
                                              PI("latent_dim", L), PS("dtype", "bf16"), PI("mb", mb),
                                              PI("chain", chain), PI("stage", stage) };
+                if (kv_rot) ps.push_back(PS("kv_rot", kv_rot));
                 if (!gate) ps.push_back(PS("mode", mode));
                 return ps;
             };
             /* y of rows [r0, r0 + m) through `r`, packed on the host */
             auto launch = [&](const RadKernelInfo* r, int64_t r0, int64_t m, long long mb, long long chain,
-                              bool pitched, bool gate, long long stage = 0) {
+                              bool pitched, bool gate, long long stage = 0, const char* kv_rot = nullptr) {
                 const int64_t xp = pitched ? XW + 3 : XW, wp = pitched ? L + 3 : L,
                               gp = pitched ? GW + 3 : GW, ypt = pitched ? YW + 3 : YW;
                 uint16_t* y = (uint16_t*)dalloc((size_t)(m * ypt + 8) * 2) + (pitched ? 1 : 0);
@@ -36996,7 +37080,7 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
                                               T2(pitched ? pw : dw, WR, L, wp) };
                 if (gate) ts.push_back(T2((pitched ? pg : dg) + r0 * gp, m, GW, gp));
                 ts.push_back(T2(y, m, YW, ypt));
-                std::vector<RadParam> ps = prm(m, mb, chain, gate, stage);
+                std::vector<RadParam> ps = prm(m, mb, chain, gate, stage, kv_rot);
                 run_case(r, ts, ps);
                 std::vector<uint16_t> o((size_t)(m * YW)), rowb((size_t)ypt);
                 for (int64_t i = 0; i < m; ++i) {
@@ -37028,7 +37112,36 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
             if (pit != alone) { same = false; where = "pitched"; }
             ok(fmt("mla_project_kv %s heads %lld: a token's bytes do not depend on M, mb, stage, the chained form or "
                    "the operand layout", mode, (long long)H).c_str(), same, where);
-            if (ab) continue;
+            if (ab) {
+                /* X-07's frame has its own arm (NC 8, one token tile a wave, unchained); the law holds
+                 * there too: every row's bytes are the row's alone, whatever M, mb, chain, the layout,
+                 * a slice, and it is not the plain arm's bytes (else the flag did nothing). */
+                std::vector<uint16_t> rot((size_t)(M * YW));
+                for (int64_t t = 0; t < M; ++t) {
+                    const auto o = launch(row, t, 1, 0, 0, false, false, 0, "wht128");
+                    std::memcpy(&rot[(size_t)(t * YW)], o.data(), o.size() * 2);
+                }
+                bool rsame = true;
+                const bool rdiff = rot != alone;
+                std::string rwhere;
+                for (const long long chain : { 0, 1 })
+                    for (const long long mb : { 0, 1, 2, 4, 8 })
+                        for (const int64_t m : { M, (int64_t)9 }) {
+                            const auto o = launch(row, 0, m, mb, chain, false, false, 0, "wht128");
+                            if (!std::equal(o.begin(), o.end(), rot.begin())) {
+                                rsame = false;
+                                rwhere = fmt("M %lld mb %lld chain %lld", (long long)m, mb, chain);
+                            }
+                        }
+                const auto rtail = launch(row, 5, M - 5, 0, 0, false, false, 0, "wht128");
+                if (!std::equal(rtail.begin(), rtail.end(), rot.begin() + 5 * YW)) { rsame = false; rwhere = "rows 5.."; }
+                const auto rpit = launch(row, 0, M, 0, 0, true, false, 0, "wht128");
+                if (rpit != rot) { rsame = false; rwhere = "pitched"; }
+                ok(fmt("mla_project_kv absorb heads %lld at kv_rot wht128: a token's bytes do not depend on M, mb, "
+                       "the chained form, the layout or a slice, and are not the plain row's", (long long)H).c_str(),
+                   rsame && rdiff, rwhere);
+                continue;
+            }
             /* the fused gate against gate_mul over the expansion */
             uint16_t* dao = up(alone, M, YW, YW, 0);
             uint16_t* dag = (uint16_t*)dalloc((size_t)(M * GW) * 2);
@@ -37051,6 +37164,9 @@ static void hy4_mla_project_kv_case(const Plugin& pl) {
                                 where = fmt("mb %lld chain %lld stage %lld%s", mb, chain, stage, pitched ? " pitched" : "");
                             }
                         }
+            /* X-07: the expansion takes the flag and cannot act on it (the sink un-rotated the
+             * latent, design note §5), so its bytes and the fused pair's are the plain ones */
+            if (launch(fused, 0, M, 0, 0, false, true, 0, "wht128") != want) { fsame = false; where = "kv_rot wht128"; }
             const auto o9 = launch(fused, 0, 9, 0, 1, false, true);
             if (!std::equal(o9.begin(), o9.end(), want.begin())) { fsame = false; where = "M 9 chained"; }
             ok(fmt("mla_expand_gate heads %lld == mla_project_kv expand + gate_mul, bit for bit", (long long)H).c_str(),
@@ -37562,7 +37678,7 @@ static void device_phase(const Plugin& pl) {
     kv_store_case(pl, "kv_store_bf16", "bf16", true);
     kv_store_case(pl, "kv_store_fp8",  "fp8_e4m3", false, false);
     kv_store_i8_case(pl);
-    kv_store_i8_latent_case(pl);
+    kv_store_i8_latent_case(pl); kv_store_i8_latent_order_case(pl);
 
     /* --- attention --- */
     attn_numeric_case(pl, "attn_prefill_h256_gqa6_i8", 256, 6, 32, "i8", 0, 256);
@@ -40479,6 +40595,11 @@ static void device_phase(const Plugin& pl) {
         for (const bool rot : { false, true }) {
             mla_sink_i8_check(pl, true, 32, { 4, 1 }, { 3000, 4100 }, 0, 4, rot);
             mla_sink_i8_check(pl, true, 8, { 1, 2 }, { 1, 513 }, 0, 4, rot);
+            /* prefill-shaped launches (many rows, stable 0): the split / unsplit forms */
+            mla_sink_i8_check(pl, true, 16, { 512 }, { 4096 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, true, 16, { 200, 100 }, { 2048, 3000 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, true, 16, { 64 }, { 2048 }, 0, 4, rot, 0);
+            mla_sink_i8_check(pl, false, 16, { 512 }, { 4096 }, 512, 4, rot, 0);
         }
     }
     if (sel("mla_attn_rows_bf16")) {
